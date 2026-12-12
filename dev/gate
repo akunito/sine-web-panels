@@ -124,7 +124,8 @@ if [ -n "$rev" ]; then
   # A pushed commit that carries its own gate is judged by that gate, not by this checkout's.
   if [ -z "${GATE_INNER:-}" ] && [ -x "$tree/dev/gate" ] && ! diff -rq "$tree/dev" "$here" >/dev/null; then
     echo "gate: using the pushed commit's own dev/gate"
-    GATE_INNER=1 "$tree/dev/gate" --rev "$rev" --range "$range" $([ $full = 1 ] && echo --full); exit $?
+    extra=(); [ $full = 1 ] && extra=(--full)
+    GATE_INNER=1 "$tree/dev/gate" --rev "$rev" --range "$range" "${extra[@]}"; exit $?
   fi
 else
   tree=$root
