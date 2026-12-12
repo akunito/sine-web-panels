@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Negative tests for dev/gate: each case breaks exactly one thing in a clean fixture and must fail
+# with that check's own FIX(<check>) message; the clean fixture must pass every check.
+# Fixtures live in a throwaway git repo (never a copy of this repo).
+set -uo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+gate="$here/gate"
+# Hooks export these (GIT_DIR in linked worktrees): left set, every git call below would hit the
+# real repository instead of the fixture.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX GATE_NO_TEST GATE_INNER
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+t=$(mktemp -d -t gate-selftest.XXXXXX)
+trap 'rm -rf -- "$t"' EXIT
+cd "$t" || exit 1
+git init -q -b main . && git config user.email t@t && git config user.name t && git config commit.gpgsign false
+fails=0 cases=0
+
+expect() {  # pass|fail LABEL CHECK ARGS...   (fail must print FIX(CHECK))
+  local want=$1 label=$2 check=$3 out rc; shift 3
+  cases=$((cases + 1))
+  out=$("$gate" check "$check" "$@" 2>&1); rc=$?
+  if [ "$want" = pass ] && [ $rc -eq 0 ]; then return 0; fi
+  if [ "$want" = fail ] && [ $rc -ne 0 ] && grep -qF "FIX($check)" <<<"$out"; then return 0; fi
+  echo "selftest: expected $want with FIX($check) for '$label' (rc=$rc)"; echo "$out" | sed 's/^/  | /'
+  fails=$((fails + 1))
+}
+commit() { git add -A && git commit -qm "$1"; }
+clean_src() {
+  cat > scripts/a.uc.mjs <<'EOF'
+const PANEL_ID_ATTRIBUTE = "sine-web-panel-id";
+// never use innerHTML or eval( here
+/* getSystemPrincipal is banned */
+export function setElementAttributes(element, attrs = {}) {
+  for (const [name, value] of Object.entries(attrs)) {
+    if (/^on/i.test(name)) {
+      console.warn(`[Web Panels] Refused event-handler attribute "${name}".`);
+      continue;
+    }
+    element.setAttribute(name, String(value));
+  }
+}
+export function mark(tab, id) {
+  tab.setAttribute(PANEL_ID_ATTRIBUTE, id);
+  tab.setAttribute("aria-label", id);
+}
+EOF
+}
+sink_case() {  # LABEL LINE — append one line to the clean source and expect the sinks check to fail
+  clean_src; printf '%s\n' "$2" >> scripts/a.uc.mjs
+  expect fail "$1" sinks "$t"
+}
+
+# clean fixture
+mkdir -p scripts/tests
+printf '{"id":"x","name":"x","description":"x","version":"1","style":{"chrome":"a.css"},"scripts":{"scripts/a.uc.mjs":{"include":["chrome://browser/content/browser.xhtml"]}}}' > theme.json
+cp "$here/../scripts/validate-package.mjs" scripts/ || exit 1
+touch a.css
+clean_src
+echo 'import { test } from "node:test"; test("ok", () => {});' > scripts/tests/a.test.mjs
+commit base
+git update-ref refs/remotes/upstream/main HEAD
+expect pass "clean package" package "$t"
+expect pass "clean suite" tests "$t"
+expect pass "clean source" sinks "$t"
+expect pass "no commits" tests-with-change upstream/main..HEAD
+expect pass "clean diff" whitespace upstream/main
+expect pass "no methodology" no-methodology HEAD refs/heads/fix/x
+
+# package
+mv a.css b.css; expect fail "theme.json names a missing stylesheet" package "$t"; mv b.css a.css
+echo 'export const = ;' > scripts/a.uc.mjs; expect fail "script with a syntax error" package "$t"; clean_src
+
+# tests
+echo 'import assert from "node:assert"; import { test } from "node:test"; test("bad", () => assert.equal(1, 2));' > scripts/tests/b.test.mjs
+expect fail "failing test" tests "$t"; rm scripts/tests/b.test.mjs
+
+# sinks: deny list, one sink per case
+sink_case "innerHTML assignment" 'node.innerHTML = title;'
+sink_case "innerHTML via brackets" 'node["innerHTML"] = title;'
+sink_case "insertAdjacentHTML" 'node.insertAdjacentHTML("beforeend", title);'
+sink_case "eval" 'w.eval(code);'
+sink_case "Function constructor without new" 'const f = Function(code);'
+sink_case "string setTimeout" 'setTimeout("run()", 10);'
+sink_case "system principal load" 'gBrowser.addTab(url, { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });'
+sink_case "trusted tab helper" 'gBrowser.addTrustedTab(url);'
+sink_case "code after a closed block comment" '/* fine */ node.innerHTML = title;'
+# sinks: setAttribute pin, one break per case
+sink_case "literal on… attribute" 'button.setAttribute("onclick", code);'
+sink_case "on… attribute in single quotes" "button.setAttribute('onoverflow', code);"
+sink_case "attribute name from data" 'tab.setAttribute(name, data[name]);'
+sink_case "attribute name from a template" 'tab.setAttribute(`on${kind}`, code);'
+sink_case "const bound to an on… name" 'const HANDLER_ATTRIBUTE = "onclick";
+tab.setAttribute(HANDLER_ATTRIBUTE, code);'
+sink_case "setAttributeNS with a data name" 'tab.setAttributeNS(null, name, code);'
+clean_src; sed -i 's|/\^on/i.test(name)|/^data/i.test(name)|' scripts/a.uc.mjs
+expect fail "helper lost its on… refusal" sinks "$t"
+clean_src; sed -i 's|^    element.setAttribute(name, String(value));|    node.setAttribute(name, String(value));|' scripts/a.uc.mjs
+expect fail "dynamic name outside the helper's pinned line" sinks "$t"
+sink_case "helper's dynamic line copied outside the helper" 'function leak(element, name, value) {
+  element.setAttribute(name, String(value));
+}'
+clean_src
+
+# tests-with-change
+echo 'export const b = 2;' >> scripts/a.uc.mjs; commit "source without test"
+expect fail "source commit without a test" tests-with-change upstream/main..HEAD
+GATE_NO_TEST="css look only" expect pass "waived with GATE_NO_TEST" tests-with-change upstream/main..HEAD
+git reset -q --hard upstream/main
+echo 'export const b = 2;' >> scripts/a.uc.mjs; echo '// fixture' > scripts/tests/README.md; commit "source + non-test file in tests/"
+expect fail "tests/ touched but no *.test.mjs" tests-with-change upstream/main..HEAD
+git reset -q --hard upstream/main
+echo 'export const b = 2;' >> scripts/a.uc.mjs; echo '// b' >> scripts/tests/a.test.mjs; commit "source with test"
+echo '# docs' > README.md; commit "docs only"
+expect pass "source+test commit and docs commit" tests-with-change upstream/main..HEAD
+
+# whitespace
+printf 'trailing \n' > README.md
+expect fail "trailing whitespace" whitespace upstream/main
+git checkout -q README.md
+
+# no-methodology: one methodology path per case
+for p in CLAUDE.md .claude/skills/x/SKILL.md .githooks/pre-push dev/gate; do
+  git reset -q --hard upstream/main
+  mkdir -p "$(dirname "$p")" && echo x > "$p" && commit "adds $p"
+  expect fail "branch carrying $p" no-methodology HEAD refs/heads/fix/x
+done
+
+if [ $fails -gt 0 ]; then echo "selftest: $fails of $cases expectation(s) broken"; exit 1; fi
+echo "selftest: $cases cases, every check fails on its own bad fixture"

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# The one gate. Fast tier runs in the pre-push hook; --full adds the real Zen smoke (DESK/X13).
+#   dev/gate                     working tree + commits BASE..HEAD (BASE = merge-base with upstream/main)
+#   dev/gate --full              ... plus dev/zen-smoke
+#   dev/gate --rev SHA --range A..B   the committed tree of SHA, extracted with git archive (pre-push)
+#   dev/gate check NAME ARGS     one check, for the self-test
+# Methodology files (CLAUDE.md .claude/ .githooks/ dev/) live only on our fork's main; see CLAUDE.md.
+set -uo pipefail
+
+# Root from this script's path: hooks in linked worktrees export GIT_DIR, which makes
+# `git rev-parse --show-toplevel` unreliable.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(dirname "$here")
+METHODOLOGY_PATHS=(CLAUDE.md .claude .githooks dev)
+# Shipped source of both mods; a change here needs a test change in the same commit.
+SRC_RE='^(scripts/[^/]+\.(mjs|js|css)|tidy-pinned-folders/(chrome\.css|scripts/[^/]+\.(mjs|js)))$'
+SRC_EXCLUDE_RE='(^|/)validate-package\.mjs$'
+
+if [ -t 2 ]; then red() { printf '\033[31m%s\033[0m\n' "$*" >&2; }; else red() { printf '%s\n' "$*" >&2; }; fi
+
+base_of() {  # REV
+  local r
+  for r in upstream/main origin/main; do
+    git rev-parse -q --verify "$r^{commit}" >/dev/null && { git merge-base "$1" "$r"; return; }
+  done
+  git rev-parse "$1"
+}
+
+# --- checks: each names its fix on failure --------------------------------
+check_package() {  # DIR
+  local d=$1 rc=0
+  (cd "$d" && node scripts/validate-package.mjs) || rc=1
+  if [ -f "$d/tidy-pinned-folders/scripts/validate-package.mjs" ]; then
+    (cd "$d/tidy-pinned-folders" && node scripts/validate-package.mjs) || rc=1
+  fi
+  [ $rc = 0 ] || red "FIX(package): theme.json must name existing files and every script must pass node --check."
+  return $rc
+}
+
+check_tests() {  # DIR
+  local d=$1
+  shopt -s nullglob
+  local files=("$d"/scripts/tests/*.mjs "$d"/tidy-pinned-folders/scripts/tests/*.mjs)
+  shopt -u nullglob
+  [ ${#files[@]} -gt 0 ] || { red "FIX(tests): no test files under scripts/tests/"; return 1; }
+  # Measured 2026-10-02 (DESK_W11): a failing assert.deepEqual over the fake chrome window
+  # serialises the circular fake DOM and ran WSL out of memory. The cap kills node, not WSL.
+  if ! (cd "$d" && NODE_OPTIONS=--max-old-space-size=512 timeout 120 node --test "${files[@]}" >"$tmp/tests.log" 2>&1); then
+    grep -E '^not ok|✖|Error' "$tmp/tests.log" | head -40 >&2
+    red "FIX(tests): make node --test pass. Assert on labels/ids, never deepEqual on fake DOM objects."
+    return 1
+  fi
+  grep -E '^ℹ (tests|pass|fail) ' "$tmp/tests.log" | tr '\n' ' '; echo
+}
+
+check_sinks() {  # DIR
+  node "$here/check-chrome-sinks.mjs" "$1"
+}
+
+check_tests_with_change() {  # RANGE
+  local range=$1 c files src bad=0 list
+  list=$(git rev-list --no-merges "$range") || { red "FIX(tests-with-change): bad range $range"; return 1; }
+  for c in $list; do
+    files=$(git diff-tree --no-commit-id --name-only -r "$c")
+    src=$(grep -E "$SRC_RE" <<<"$files" | grep -vE "$SRC_EXCLUDE_RE")
+    [ -z "$src" ] && continue
+    grep -qE '(^|/)tests/[^/]+\.test\.mjs$' <<<"$files" && continue
+    red "$(git log -1 --format='%h %s' "$c"): changes $(echo $src) but no *.test.mjs"
+    bad=1
+  done
+  [ $bad = 0 ] && return 0
+  if [ -n "${GATE_NO_TEST:-}" ]; then
+    echo "tests-with-change waived: GATE_NO_TEST=$GATE_NO_TEST"; return 0
+  fi
+  red "FIX(tests-with-change): every change to mod source ships with a *.test.mjs change in the same"
+  red "     commit (ZEN-18); pull a pure function out if the class is in the way. Truly untestable"
+  red "     (CSS look, Zen-only timing)? push with GATE_NO_TEST='<reason>'."
+  return 1
+}
+
+check_whitespace() {  # FROM [TO]  (changes since FROM; worktree when no TO; old debt is not re-flagged)
+  git diff --check "$@" -- . && return 0
+  red "FIX(whitespace): remove the trailing whitespace / conflict markers listed above."
+  return 1
+}
+
+check_no_methodology() {  # SHA REF — the tree pushed to REF must not carry our methodology files
+  local sha=$1 ref=$2 against=upstream/main leaked
+  git rev-parse -q --verify "$against^{commit}" >/dev/null || against=$(git hash-object -t tree /dev/null)
+  leaked=$(git diff --name-only "$against" "$sha" -- "${METHODOLOGY_PATHS[@]}")
+  [ -z "$leaked" ] && return 0
+  echo "$leaked" | head -5 >&2
+  red "FIX(no-methodology): $ref would carry our methodology files, which never go upstream. Make the"
+  red "     PR branch with  git rebase --onto upstream/main main <branch>  and push that."
+  red "     Trunk-based work for our fork only: name the branch wip/<name>."
+  return 1
+}
+
+# --- driver ---------------------------------------------------------------
+tmp=$(mktemp -d -t gate.XXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+
+if [ "${1:-}" = check ]; then
+  name=$2; shift 2
+  "check_${name//-/_}" "$@"; exit $?
+fi
+
+full=0 rev="" range=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --full) full=1; shift ;;
+    --rev) rev=$2; shift 2 ;;
+    --range) range=$2; shift 2 ;;
+    *) echo "usage: dev/gate [--full] [--rev SHA --range A..B] | dev/gate check NAME ARGS" >&2; exit 2 ;;
+  esac
+done
+command -v node >/dev/null || { red "node not on PATH (dotfiles declares it on DESK/X13/W11)"; exit 2; }
+
+if [ -n "$rev" ]; then
+  tree="$tmp/tree"; mkdir -p "$tree"
+  git archive "$rev" | tar -x -C "$tree" || { red "git archive $rev failed"; exit 2; }
+  [ -n "$range" ] || range="$(base_of "$rev")..$rev"
+  ws=("${range%%..*}" "$rev")
+  # A pushed commit that carries its own gate is judged by that gate, not by this checkout's.
+  if [ -z "${GATE_INNER:-}" ] && [ -x "$tree/dev/gate" ] && ! diff -rq "$tree/dev" "$here" >/dev/null; then
+    echo "gate: using the pushed commit's own dev/gate"
+    GATE_INNER=1 "$tree/dev/gate" --rev "$rev" --range "$range" $([ $full = 1 ] && echo --full); exit $?
+  fi
+else
+  tree=$root
+  base=$(base_of HEAD)
+  [ -n "$range" ] || range="$base..HEAD"
+  ws=("$base")
+fi
+
+fails=()
+step() {  # NAME CMD...
+  local name=$1 t0=$SECONDS; shift
+  if "$@"; then echo "ok   $name ($((SECONDS - t0))s)"; else red "FAIL $name"; fails+=("$name"); fi
+}
+step package check_package "$tree"
+step tests check_tests "$tree"
+step sinks check_sinks "$tree"
+step tests-with-change check_tests_with_change "$range"
+step whitespace check_whitespace "${ws[@]}"
+step gate-selftest "$here/gate-selftest"
+[ $full = 1 ] && step zen-smoke "$here/zen-smoke" --tree "$tree"
+
+if [ ${#fails[@]} -gt 0 ]; then red "gate: FAILED: ${fails[*]}"; exit 1; fi
+echo "gate: pass ($([ $full = 1 ] && echo full || echo fast), ${SECONDS}s)"

@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Real-surface smoke test: load the mod from a tree into a throwaway Zen profile on Xvfb,
+# drive it over Marionette (chrome context), print JSON evidence + a screenshot path, clean up.
+#   dev/zen-smoke [--tree DIR] [--drive FILE.js] [--keep] [--out DIR]
+# --drive: body of an async chrome-context function (w = browser window, sleep(ms) available) run
+# after the smoke; its return value lands in the evidence as "drive"; {pass:false} or a throw fails.
+# Linux only (DESK/X13). DESK_W11 needs the PowerShell client: see the project memory
+# reference_zen_marionette_testing_w11.md.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tree=$(git -C "$here" rev-parse --show-toplevel)
+keep=0
+drive=""
+out="${XDG_RUNTIME_DIR:-/tmp}/zen-smoke-evidence"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --tree) tree=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --drive) drive=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    *) echo "usage: dev/zen-smoke [--tree DIR] [--drive FILE.js] [--keep] [--out DIR]" >&2; exit 2 ;;
+  esac
+done
+
+# --- doctor ---------------------------------------------------------------
+fail() { echo "zen-smoke: $*" >&2; exit 3; }
+zen=$(command -v zen-beta || command -v zen || true)
+[ -n "$zen" ] || fail "no zen-beta/zen on PATH (Linux only; W11 uses the PowerShell client)"
+command -v Xvfb >/dev/null || fail "no Xvfb on PATH"
+command -v python3 >/dev/null || fail "no python3 on PATH"
+real_chrome=${ZEN_CHROME_DIR:-}
+if [ -z "$real_chrome" ]; then
+  for d in "$HOME"/.zen/*/chrome; do
+    [ -d "$d/sine-mods" ] && [ -d "$d/JS" ] && { real_chrome=$d; break; }
+  done
+fi
+[ -n "$real_chrome" ] && [ -d "$real_chrome/JS" ] || fail "no Zen profile with Sine (chrome/JS + chrome/sine-mods); set ZEN_CHROME_DIR"
+[ -f "$tree/theme.json" ] || fail "$tree has no theme.json"
+[ -z "$drive" ] || [ -f "$drive" ] || fail "no drive script $drive"
+
+# --- launch ---------------------------------------------------------------
+prof=$(mktemp -d -t zen-smoke.XXXXXX)
+xvfb_pid=""
+zen_pid=""
+cleanup() {
+  [ -n "$zen_pid" ] && kill "$zen_pid" 2>/dev/null || true
+  [ -n "$xvfb_pid" ] && kill "$xvfb_pid" 2>/dev/null || true
+  if [ "$keep" = 1 ]; then echo "zen-smoke: kept profile $prof" >&2; else rm -rf -- "$prof"; fi
+}
+trap cleanup EXIT
+
+# Only chrome/ is copied (Sine engine + mods.json, ~400 KB): no cookies, no session, no account.
+cp -rL "$real_chrome" "$prof/chrome"
+mod="$prof/chrome/sine-mods/sine-web-panels"
+rm -rf -- "$mod"; mkdir -p "$mod"
+cp -r "$tree/theme.json" "$tree/preferences.json" "$tree/assets" "$mod/"
+mkdir -p "$mod/scripts"
+find "$tree/scripts" -maxdepth 1 -type f -exec cp {} "$mod/scripts/" \;
+
+port=$(python3 -I -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
+cat > "$prof/user.js" <<EOF
+user_pref("marionette.port", $port);
+user_pref("identity.fxaccounts.enabled", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("zen.welcome-screen.seen", true);
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);
+user_pref("sine.engine.auto-update", false);
+user_pref("sine.web-panels.items", "[{\"type\":\"panel\",\"id\":\"panel-smoke\",\"url\":\"https://example.com/\"}]");
+EOF
+
+disp=""
+for n in $(seq 99 120); do
+  [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ] || { disp=":$n"; break; }
+done
+[ -n "$disp" ] || fail "no free X display in :99..:120"
+Xvfb "$disp" -screen 0 1600x1000x24 -nolisten tcp >/dev/null 2>&1 &
+xvfb_pid=$!
+sleep 1
+# Measured 2026-11-27 (Zen 1.22.1b): without -remote-allow-system-access chrome context sees NO
+# windows; --headless likewise shows no browser window to Marionette. Hence Xvfb, not headless.
+env -u WAYLAND_DISPLAY DISPLAY="$disp" MOZ_ENABLE_WAYLAND=0 \
+  "$zen" -profile "$prof" -no-remote -marionette -remote-allow-system-access >"$prof/zen.log" 2>&1 &
+zen_pid=$!
+
+# --- drive + evidence -----------------------------------------------------
+mkdir -p "$out"
+shot="$out/zen-smoke-$(date +%Y%m%d-%H%M%S).png"
+set +e
+python3 -I - "$port" "$shot" "$drive" <<'PY'
+import base64, json, socket, sys, time
+
+port, shot, drive = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+
+def connect():
+    deadline = time.time() + 60
+    while True:
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=5)
+        except OSError:
+            if time.time() > deadline:
+                raise SystemExit("zen-smoke: Marionette never listened on port %d" % port)
+            time.sleep(0.5)
+
+sock = connect()
+sock.settimeout(90)
+buf = b""
+def read_msg():
+    global buf
+    while b":" not in buf:
+        buf += sock.recv(65536)
+    n, rest = buf.split(b":", 1)
+    n = int(n)
+    while len(rest) < n:
+        rest += sock.recv(65536)
+    buf = rest[n:]
+    return json.loads(rest[:n])
+
+read_msg()  # server hello
+mid = 0
+def cmd(name, params=None):
+    global mid
+    mid += 1
+    body = json.dumps([0, mid, name, params or {}]).encode()
+    sock.sendall(str(len(body)).encode() + b":" + body)
+    while True:
+        msg = read_msg()
+        if msg[1] == mid:
+            if msg[2]:
+                raise SystemExit("zen-smoke: %s failed: %s" % (name, msg[2]))
+            return msg[3]
+
+cmd("WebDriver:NewSession", {"capabilities": {}})
+cmd("Marionette:SetContext", {"value": "chrome"})
+cmd("WebDriver:SetTimeouts", {"script": 90000})
+
+# Async chrome script: the last argument is the resolve callback.
+DRIVE = r"""
+const resolve = arguments[arguments.length - 1];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  try {
+    const ev = { rail: false, buttons: 0 };
+    let w = null;
+    for (let i = 0; i < 120; i++) {
+      w = Services.wm.getMostRecentWindow("navigator:browser");
+      if (w && w.document.getElementById("sine-web-panels-rail")) break;
+      await sleep(250);
+    }
+    if (!w) { resolve({ ...ev, error: "no browser window" }); return; }
+    ev.zen = Services.appinfo.version;
+    ev.rail = !!w.document.getElementById("sine-web-panels-rail");
+    const buttons = w.document.querySelectorAll(".sine-web-panels-panel-button");
+    ev.buttons = buttons.length;
+    if (!buttons.length) { resolve(ev); return; }
+    // Open an ordinary page first, as a real window has: a fresh window holds only Zen's empty
+    // New Tab, and the mod needs an ordinary tab to hand the selection back to on close.
+    const page = w.gBrowser.addTab("about:robots", { triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal() });
+    w.gBrowser.selectedTab = page;
+    await sleep(500);
+    w.document.querySelector('.sine-web-panels-panel-button[data-item-id="panel-smoke"]').click();
+    let tab = null;
+    for (let i = 0; i < 80; i++) {
+      tab = w.gBrowser.tabs.find(t => t.getAttribute("sine-web-panel-id") === "panel-smoke");
+      if (tab && tab.linkedBrowser?.currentURI?.spec?.startsWith("https://example.com")) break;
+      await sleep(250);
+    }
+    ev.panelTab = !!tab;
+    if (tab) {
+      ev.panelUrl = tab.linkedBrowser?.currentURI?.spec ?? null;
+      ev.remoteType = tab.linkedBrowser?.remoteType ?? null;
+        ev.selected = w.gBrowser.selectedTab === tab;
+      ev.deckSelected = !!tab.linkedBrowser?.closest?.(".browserSidebarContainer")?.classList.contains("deck-selected");
+    }
+    // The rail re-renders its buttons on every change: re-query, never reuse a captured one.
+    ev.tabs = w.gBrowser.tabs.map(t => ({ label: t.label, panel: t.getAttribute("sine-web-panel-id"), inStrip: t.checkVisibility() }));
+    ev.active = w.document.querySelector('.sine-web-panels-panel-button[data-item-id="panel-smoke"]')?.getAttribute("active") === "true";
+    resolve(ev);
+  } catch (e) { resolve({ error: String(e) }); }
+})();
+"""
+ev = cmd("WebDriver:ExecuteAsyncScript", {"script": DRIVE, "args": []})["value"]
+time.sleep(1.5)  # let the page paint before the screenshot
+png = cmd("WebDriver:TakeScreenshot", {"full": True})["value"]
+open(shot, "wb").write(base64.b64decode(png))
+ev["screenshot"] = shot
+
+# While open, the panel's tab IS gBrowser.selectedTab (SECURITY.md), so check the strip after
+# closing. Measured 2026-12-12 (Zen 1.22.1b): the closed panel's tab reports tab.hidden === false
+# yet is not drawn in the strip; checkVisibility() is the signal that matches the screenshot.
+CLOSE = r"""
+const resolve = arguments[arguments.length - 1];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+(async () => {
+  try {
+    const w = Services.wm.getMostRecentWindow("navigator:browser");
+    w.document.querySelector('.sine-web-panels-panel-button[data-item-id="panel-smoke"]').click();
+    await sleep(1000);
+    const tab = w.gBrowser.tabs.find(t => t.getAttribute("sine-web-panel-id") === "panel-smoke");
+    resolve({ tabKept: !!tab, inStrip: tab ? tab.checkVisibility() : null, selectedIsPanel: w.gBrowser.selectedTab === tab,
+              selectedUrl: w.gBrowser.selectedBrowser.currentURI.spec });
+  } catch (e) { resolve({ error: String(e) }); }
+})();
+"""
+ev["afterClose"] = (cmd("WebDriver:ExecuteAsyncScript", {"script": CLOSE, "args": []})["value"]
+                   if ev.get("panelTab") else {"skipped": "panel never opened"})
+shot_closed = shot.replace(".png", "-closed.png")
+open(shot_closed, "wb").write(base64.b64decode(cmd("WebDriver:TakeScreenshot", {"full": True})["value"]))
+ev["afterClose"]["screenshot"] = shot_closed
+if drive:
+    body = open(drive).read()
+    script = ("const resolve = arguments[arguments.length - 1];\n"
+              "const sleep = ms => new Promise(r => setTimeout(r, ms));\n"
+              "(async () => { try { const w = Services.wm.getMostRecentWindow('navigator:browser');\n"
+              "resolve(await (async () => {\n" + body + "\n})()); } catch (e) { resolve({ pass: false, error: String(e) }); } })();")
+    ev["drive"] = cmd("WebDriver:ExecuteAsyncScript", {"script": script, "args": []})["value"]
+    shot_drive = shot.replace(".png", "-drive.png")
+    open(shot_drive, "wb").write(base64.b64decode(cmd("WebDriver:TakeScreenshot", {"full": True})["value"]))
+    ev["driveScreenshot"] = shot_drive
+drive_ok = not drive or not (isinstance(ev.get("drive"), dict) and ev["drive"].get("pass") is False)
+ok = drive_ok and (ev.get("rail") and ev.get("buttons") == 1 and ev.get("panelTab")
+      and str(ev.get("panelUrl", "")).startswith("https://example.com")
+      and str(ev.get("remoteType", "")).startswith("webIsolated") and ev.get("active")
+      and ev["afterClose"].get("inStrip") is False and ev["afterClose"].get("selectedIsPanel") is False)
+ev["pass"] = bool(ok)
+print(json.dumps(ev, indent=2))
+try:
+    cmd("Marionette:Quit", {"flags": ["eForceQuit"]})
+except BaseException:
+    pass
+sys.exit(0 if ok else 1)
+PY
+rc=$?
+set -e
+if [ $rc -ne 0 ]; then
+  echo "zen-smoke: FAIL (exit $rc). Last lines of zen.log:" >&2
+  tail -n 20 "$prof/zen.log" >&2 || true
+fi
+for _ in $(seq 1 20); do kill -0 "$zen_pid" 2>/dev/null || break; sleep 0.5; done
+exit $rc

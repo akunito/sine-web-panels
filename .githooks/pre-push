@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Setup (once per clone): git config core.hooksPath .githooks
+# Gates the exact commit being pushed (dev/gate --rev extracts it with git archive; the working
+# tree is never what is judged) and refuses methodology files on any ref
+# that can become an upstream PR. Only our fork's main, methodology/* and wip/* may carry them.
+# A branch rebased onto upstream/main has no .githooks, so no hook runs there: by construction it
+# carries no methodology files; gate it before the rebase (same mod files).
+set -uo pipefail
+remote=$1 url=$2
+# Root from this file's path: in linked worktrees hooks run with GIT_DIR exported.
+gate="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/dev/gate"
+zero=0000000000000000000000000000000000000000
+upstream_url=$(git remote get-url upstream 2>/dev/null || true)
+rc=0
+
+while read -r lref lsha rref rsha; do
+  [ "$lsha" = "$zero" ] && continue  # branch deletion
+  ours=0
+  if [ "$url" != "$upstream_url" ] && [[ "$url" != *dehyde/* ]]; then
+    case "$rref" in refs/heads/main|refs/heads/methodology/*|refs/heads/wip/*) ours=1 ;; esac
+  fi
+  if [ $ours = 0 ]; then
+    "$gate" check no-methodology "$lsha" "$remote $rref" </dev/null || rc=1
+  fi
+  if [ "$rsha" != "$zero" ] && git merge-base --is-ancestor "$rsha" "$lsha" 2>/dev/null; then
+    from=$rsha
+  else
+    from=$(git merge-base "$lsha" upstream/main 2>/dev/null || git merge-base "$lsha" origin/main)
+  fi
+  echo "pre-push: gating $rref at ${lsha:0:9} (commits ${from:0:9}..${lsha:0:9})"
+  "$gate" --rev "$lsha" --range "$from..$lsha" </dev/null || rc=1
+done
+
+[ $rc = 0 ] || echo "pre-push: refused. Fix the FAILs above (emergency only: git push --no-verify, say why)." >&2
+exit $rc
