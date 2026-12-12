@@ -5,13 +5,14 @@
 set -uo pipefail
 # Hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE; left set, a fixture's git init/commit acts on
 # the real repository (it replaced the index and set core.bare in another repo, 2026-12-12).
+# shellcheck disable=SC2046  # one name per word is the point
 unset $(git rev-parse --local-env-vars)
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 gate="$here/gate"
 unset GIT_PREFIX GATE_NO_TEST GATE_INNER
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 t=$(mktemp -d -t gate-selftest.XXXXXX)
-trap 'rm -rf -- "$t"' EXIT
+trap 'rm -rf -- "$t" "$t.remote.git"' EXIT
 cd "$t" || exit 1
 git init -q -b main . && git config user.email t@t && git config user.name t && git config commit.gpgsign false
 fails=0 cases=0
@@ -65,7 +66,6 @@ expect pass "clean suite" tests "$t"
 expect pass "clean source" sinks "$t"
 expect pass "no commits" tests-with-change upstream/main..HEAD
 expect pass "clean diff" whitespace upstream/main
-expect pass "no methodology" no-methodology HEAD refs/heads/fix/x
 
 # package
 mv a.css b.css; expect fail "theme.json names a missing stylesheet" package "$t"; mv b.css a.css
@@ -97,6 +97,24 @@ clean_src; sed -i 's|/\^on/i.test(name)|/^data/i.test(name)|' scripts/a.uc.mjs
 expect fail "helper lost its on… refusal" sinks "$t"
 clean_src; sed -i 's|^    element.setAttribute(name, String(value));|    node.setAttribute(name, String(value));|' scripts/a.uc.mjs
 expect fail "dynamic name outside the helper's pinned line" sinks "$t"
+sink_case "setAttributeNS with a computed namespace" 'tab.setAttributeNS(ns(), name, code);'
+sink_case "indirect setAttribute" 'el.setAttribute.call(el, name, v);'
+sink_case "createAttribute" 'el.setAttributeNode(document.createAttribute(name));'
+sink_case "eval by reference" 'const ev = globalThis.eval;'
+sink_case "constructor of a function" '(() => {}).constructor(code);'
+sink_case "XUL markup from a string" 'MozXULElement.parseXULToFragment(markup);'
+sink_case "chrome document principal" 'gBrowser.addTab(url, { triggeringPrincipal: document.nodePrincipal });'
+sink_case "javascript: URL" 'a.setAttribute("href", "javascript:" + code);'
+sink_case "data: frame script" 'mm.loadFrameScript("data:," + code, false);'
+sink_case "shadowed attribute const" 'function f(name) {
+  const PANEL_ID_ATTRIBUTE = name;
+  tab.setAttribute(PANEL_ID_ATTRIBUTE, v);
+}'
+sink_case "parameter shadowing the attribute const" 'function g(PANEL_ID_ATTRIBUTE) {
+  tab.setAttribute(PANEL_ID_ATTRIBUTE, v);
+}'
+clean_src; mkdir -p scripts/lib; echo 'node.innerHTML = title;' > scripts/lib/b.mjs
+expect fail "sink in a subdirectory" sinks "$t"; rm -r scripts/lib
 sink_case "helper's dynamic line copied outside the helper" 'function leak(element, name, value) {
   element.setAttribute(name, String(value));
 }'
@@ -110,6 +128,15 @@ git reset -q --hard upstream/main
 echo 'export const b = 2;' >> scripts/a.uc.mjs; echo '// fixture' > scripts/tests/README.md; commit "source + non-test file in tests/"
 expect fail "tests/ touched but no *.test.mjs" tests-with-change upstream/main..HEAD
 git reset -q --hard upstream/main
+echo 'export const b = 2;' >> scripts/a.uc.mjs; git rm -q scripts/tests/a.test.mjs; commit "source + deleted test"
+expect fail "source change paid with a deleted test" tests-with-change upstream/main..HEAD
+git reset -q --hard upstream/main
+mkdir -p scripts/lib && echo 'export const c = 3;' > scripts/lib/c.mjs; commit "subdir source without test"
+expect fail "source in a subdirectory without a test" tests-with-change upstream/main..HEAD
+git reset -q --hard upstream/main
+echo 'export const d = 4;' > scripts/ñ.uc.mjs; commit "non-ASCII path without test"
+expect fail "non-ASCII source path without a test" tests-with-change upstream/main..HEAD
+git reset -q --hard upstream/main
 echo 'export const b = 2;' >> scripts/a.uc.mjs; echo '// b' >> scripts/tests/a.test.mjs; commit "source with test"
 echo '# docs' > README.md; commit "docs only"
 expect pass "source+test commit and docs commit" tests-with-change upstream/main..HEAD
@@ -119,12 +146,51 @@ printf 'trailing \n' > README.md
 expect fail "trailing whitespace" whitespace upstream/main
 git checkout -q README.md
 
-# no-methodology: one methodology path per case
+# pre-push policy (dev/pre-push-policy), fed the hook's stdin directly; one break per case
+zero=0000000000000000000000000000000000000000
+ORIGIN=git@github.com:akunito/sine-web-panels.git UPSTREAM=git@github.com:dehyde/sine-web-panels.git
+expect_policy() {  # pass|fail LABEL CHECK REF URL
+  local want=$1 label=$2 check=$3 ref=$4 url=$5 out rc
+  cases=$((cases + 1))
+  out=$(printf 'refs/heads/x %s %s %s\n' "$(git rev-parse HEAD)" "$ref" "$zero" | "$here/pre-push-policy" r "$url" 2>&1); rc=$?
+  if [ "$want" = pass ] && [ $rc -eq 0 ]; then return 0; fi
+  if [ "$want" = fail ] && [ $rc -ne 0 ] && grep -qF "FIX($check)" <<<"$out"; then return 0; fi
+  echo "selftest: expected $want with FIX($check) for '$label' (rc=$rc)"; echo "$out" | sed 's/^/  | /'
+  fails=$((fails + 1))
+}
+git reset -q --hard upstream/main
+echo 'export const e = 5;' >> scripts/a.uc.mjs; echo '// e' >> scripts/tests/a.test.mjs; commit "mod change"
+expect_policy pass "mod-only PR branch to upstream" no-methodology refs/heads/fix/x "$UPSTREAM"
 for p in CLAUDE.md .claude/skills/x/SKILL.md .githooks/pre-push dev/gate; do
   git reset -q --hard upstream/main
   mkdir -p "$(dirname "$p")" && echo x > "$p" && commit "adds $p"
-  expect fail "branch carrying $p" no-methodology HEAD refs/heads/fix/x
+  expect_policy fail "PR branch carrying $p" no-methodology refs/heads/fix/x "$UPSTREAM"
 done
+expect_policy fail "methodology on an origin wip/ branch" no-methodology refs/heads/wip/x "$ORIGIN"
+expect_policy fail "main of a remote spelled DeHyde" no-methodology refs/heads/main git@github.com:DeHyde/sine-web-panels.git
+expect_policy pass "methodology on origin methodology/x" no-methodology refs/heads/methodology/x "$ORIGIN"
+expect_policy pass "methodology-only commit on origin main" main-methodology-only refs/heads/main "$ORIGIN"
+echo 'export const f = 6;' >> scripts/a.uc.mjs; echo '// f' >> scripts/tests/a.test.mjs; commit "mod change on main"
+expect_policy fail "mod commit on origin main" main-methodology-only refs/heads/main "$ORIGIN"
+# Sync of main: upstream gains an untested source commit, main merges it. Upstream commits are not ours to judge.
+git reset -q --hard HEAD~1
+git checkout -q -b up upstream/main && echo 'export const g = 7;' >> scripts/a.uc.mjs && commit "upstream, no test"
+git update-ref refs/remotes/upstream/main HEAD && git checkout -q main && git merge -q --no-edit up
+[ "$(git rev-list --count --merges upstream/main..HEAD)" = 1 ] && git cat-file -e HEAD:dev/gate || { echo "selftest: sync fixture not built"; exit 1; }
+expect_policy pass "main after git merge upstream/main" main-methodology-only refs/heads/main "$ORIGIN"
+expect pass "range from the merge-base skips upstream's untested commit" tests-with-change "$(git merge-base HEAD upstream/main)..HEAD"
+
+# installed hook: the policy runs on a real push even when the checked-out branch has no dev/
+git init -q --bare "$t.remote.git"
+git remote add origin "$t.remote.git"
+git checkout -q -b fix/y upstream/main && echo x > CLAUDE.md && commit "leaks CLAUDE.md"
+"$here/install-hook" >/dev/null
+cases=$((cases + 1))
+out=$(git push origin fix/y 2>&1); rc=$?
+if [ $rc -eq 0 ] || ! grep -qF "FIX(no-methodology)" <<<"$out" || git --git-dir="$t.remote.git" rev-parse -q --verify refs/heads/fix/y >/dev/null; then
+  echo "selftest: installed hook let fix/y through (rc=$rc)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1))
+fi
+rm -rf -- "$t.remote.git"
 
 if [ $fails -gt 0 ]; then echo "selftest: $fails of $cases expectation(s) broken"; exit 1; fi
 echo "selftest: $cases cases, every check fails on its own bad fixture"

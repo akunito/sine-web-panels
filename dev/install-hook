@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Opt-in, once per clone (Diego decides per clone): installs dev/pre-push-policy as the clone's
+# pre-push in the COMMON hooks dir and points core.hooksPath at that absolute dir, so the policy runs
+# whatever branch is checked out (a rebased PR branch has no dev/). The policy then runs dev/gate.
+# A later edit of dev/pre-push-policy needs a re-run of this script.
+#   dev/install-hook [--uninstall]     (acts on the clone of the current directory)
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+hooks="$(cd "$(git rev-parse --git-common-dir)" && pwd)/hooks"
+if [ "${1:-}" = --uninstall ]; then
+  rm -f -- "$hooks/pre-push"
+  git config --unset core.hooksPath || true
+  echo "pre-push policy removed"; exit 0
+fi
+mkdir -p "$hooks"
+if [ -e "$hooks/pre-push" ] && ! cmp -s "$hooks/pre-push" "$here/pre-push-policy"; then
+  echo "install-hook: $hooks/pre-push exists and is not ours; move it first" >&2; exit 1
+fi
+install -m 0755 "$here/pre-push-policy" "$hooks/pre-push"
+git config core.hooksPath "$hooks"
+echo "pre-push policy installed: $hooks/pre-push (core.hooksPath=$hooks)"

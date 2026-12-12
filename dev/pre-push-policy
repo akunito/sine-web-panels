@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# The pre-push hook. dev/install-hook copies it into the clone's COMMON hooks dir, because the
+# checked-out branch may have no dev/ (a PR branch rebased onto upstream). Pure git ref policy first,
+# then dev/gate on each pushed commit (gate from the checked-out tree, else from origin/main).
+#   1. Methodology paths (CLAUDE.md .claude .githooks dev) may differ from upstream/main only on
+#      origin main and methodology/*; anything else can become an upstream PR.
+#      That also keeps a feature commit from editing the gate that judges it.
+#   2. Commits on origin main (since the merge-base with upstream/main) touch only methodology paths:
+#      a mod commit there would be dropped from every upstream PR by the rebase recipe.
+set -uo pipefail
+remote=$1 url=$2
+input=$(cat)
+zero=0000000000000000000000000000000000000000
+paths=(CLAUDE.md .claude .githooks dev)
+upstream_url=$(git remote get-url upstream 2>/dev/null || true)
+base_ref=upstream/main
+git rev-parse -q --verify "$base_ref^{commit}" >/dev/null || base_ref=origin/main
+lc_url=${url,,}
+rc=0
+
+fail() { echo "FAIL $1" >&2; shift; printf '%s\n' "$@" >&2; rc=1; }
+
+while read -r _lref lsha rref _rsha; do
+  [ -n "$lsha" ] || continue
+  [ "$lsha" = "$zero" ] && continue  # branch deletion
+  ours=0
+  if [ "${lc_url}" != "${upstream_url,,}" ] && [[ "$lc_url" != *dehyde/* ]]; then
+    case "$rref" in refs/heads/main|refs/heads/methodology/*) ours=1 ;; esac
+  fi
+  from=$(git merge-base "$lsha" "$base_ref" 2>/dev/null) || from=$(git hash-object -t tree /dev/null)
+  if [ $ours = 0 ]; then
+    leaked=$(git diff --name-only "$base_ref" "$lsha" -- "${paths[@]}" 2>/dev/null)
+    [ -z "$leaked" ] || fail no-methodology "$(head -5 <<<"$leaked")" \
+      "FIX(no-methodology): $remote $rref would carry our methodology files, which never go upstream." \
+      "     Rebuild the PR branch: git fetch origin upstream && git rebase --onto upstream/main origin/main <branch>" \
+      "     then  git diff --name-only upstream/main <branch> -- CLAUDE.md .claude .githooks dev  must print nothing."
+  elif [ "$rref" = refs/heads/main ]; then
+    mod=$(git log --no-merges --format= --name-only "$from..$lsha" -- . ':!CLAUDE.md' ':!.claude' ':!.githooks' ':!dev' | sort -u | sed '/^$/d')
+    [ -z "$mod" ] || fail main-methodology-only "$(head -5 <<<"$mod")" \
+      "FIX(main-methodology-only): origin main carries only methodology commits on top of upstream/main." \
+      "     Mod changes go upstream from a branch (see CLAUDE.md), then come back via git merge upstream/main."
+  fi
+done <<<"$input"
+
+if [ $rc = 0 ]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null)
+  tmp=$(mktemp -d -t prepush.XXXXXX); trap 'rm -rf -- "$tmp"' EXIT
+  if [ -n "$top" ] && [ -x "$top/dev/gate" ]; then
+    gate="$top/dev/gate"
+  elif git cat-file -e origin/main:dev/gate 2>/dev/null; then
+    git archive origin/main | tar -x -C "$tmp" && gate="$tmp/dev/gate"
+  else
+    gate=""; echo "pre-push: WARNING no dev/gate here or on origin/main; gate not run" >&2
+  fi
+  while read -r _lref lsha rref _rsha; do
+    [ -n "$gate" ] && [ -n "$lsha" ] && [ "$lsha" != "$zero" ] || continue
+    # From the merge-base with upstream, never from the old remote tip: after a sync of main the
+    # upstream commits would land in the range, and upstream does not follow our rules.
+    from=$(git merge-base "$lsha" "$base_ref" 2>/dev/null) || continue
+    echo "pre-push: gating $rref at ${lsha:0:9} (commits ${from:0:9}..${lsha:0:9})"
+    "$gate" --rev "$lsha" --range "$from..$lsha" </dev/null || rc=1
+  done <<<"$input"
+fi
+[ $rc = 0 ] || echo "pre-push: refused (emergency only: git push --no-verify, and say why)." >&2
+exit $rc

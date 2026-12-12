@@ -2,22 +2,24 @@
 # The one gate. Fast tier runs in the pre-push hook; --full adds the real Zen smoke (DESK/X13).
 #   dev/gate                     working tree + commits BASE..HEAD (BASE = merge-base with upstream/main)
 #   dev/gate --full              ... plus dev/zen-smoke
-#   dev/gate --rev SHA --range A..B   the committed tree of SHA, extracted with git archive (pre-push)
+#   dev/gate --rev SHA --range A..B   the committed tree of SHA, extracted with git archive
+#                                (dev/pre-push-policy, the pre-push hook installed by dev/install-hook)
 #   dev/gate check NAME ARGS     one check, for the self-test
-# Methodology files (CLAUDE.md .claude/ .githooks/ dev/) live only on our fork's main; see CLAUDE.md.
+# Methodology files (CLAUDE.md .claude/ dev/) live only on our fork's main; see CLAUDE.md.
 set -uo pipefail
 # Hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE; left set, a fixture's git init/commit acts on
 # the real repository (it replaced the index and set core.bare in another repo, 2026-12-12).
+# shellcheck disable=SC2046  # one name per word is the point
 unset $(git rev-parse --local-env-vars)
 
 # Root from this script's path: hooks in linked worktrees export GIT_DIR, which makes
 # `git rev-parse --show-toplevel` unreliable.
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname "$here")
-METHODOLOGY_PATHS=(CLAUDE.md .claude .githooks dev)
-# Shipped source of both mods; a change here needs a test change in the same commit.
-SRC_RE='^(scripts/[^/]+\.(mjs|js|css)|tidy-pinned-folders/(chrome\.css|scripts/[^/]+\.(mjs|js)))$'
-SRC_EXCLUDE_RE='(^|/)validate-package\.mjs$'
+# Shipped source of both mods; a change here needs an added/modified *.test.mjs in the same commit.
+# Not seen (accepted): changes made inside a merge commit, and a test change unrelated to the source.
+SRC_RE='^(scripts|tidy-pinned-folders(/scripts)?)/(.+/)?[^/]+\.(mjs|js|css)$'
+SRC_EXCLUDE_RE='(^|/)(tests/|validate-package\.mjs$)'
 
 if [ -t 2 ]; then red() { printf '\033[31m%s\033[0m\n' "$*" >&2; }; else red() { printf '%s\n' "$*" >&2; }; fi
 
@@ -64,10 +66,12 @@ check_tests_with_change() {  # RANGE
   local range=$1 c files src bad=0 list
   list=$(git rev-list --no-merges "$range") || { red "FIX(tests-with-change): bad range $range"; return 1; }
   for c in $list; do
-    files=$(git diff-tree --no-commit-id --name-only -r "$c")
+    files=$(git -c core.quotePath=false diff-tree --no-commit-id --name-only -r "$c")
     src=$(grep -E "$SRC_RE" <<<"$files" | grep -vE "$SRC_EXCLUDE_RE")
     [ -z "$src" ] && continue
-    grep -qE '(^|/)tests/[^/]+\.test\.mjs$' <<<"$files" && continue
+    # Added or modified, so deleting a test does not count as testing the change.
+    git -c core.quotePath=false diff-tree --no-commit-id --name-only --diff-filter=AM -r "$c" \
+      | grep -qE '(^|/)tests/(.+/)?[^/]+\.test\.mjs$' && continue
     red "$(git log -1 --format='%h %s' "$c"): changes $(echo $src) but no *.test.mjs"
     bad=1
   done
@@ -84,18 +88,6 @@ check_tests_with_change() {  # RANGE
 check_whitespace() {  # FROM [TO]  (changes since FROM; worktree when no TO; old debt is not re-flagged)
   git diff --check "$@" -- . && return 0
   red "FIX(whitespace): remove the trailing whitespace / conflict markers listed above."
-  return 1
-}
-
-check_no_methodology() {  # SHA REF — the tree pushed to REF must not carry our methodology files
-  local sha=$1 ref=$2 against=upstream/main leaked
-  git rev-parse -q --verify "$against^{commit}" >/dev/null || against=$(git hash-object -t tree /dev/null)
-  leaked=$(git diff --name-only "$against" "$sha" -- "${METHODOLOGY_PATHS[@]}")
-  [ -z "$leaked" ] && return 0
-  echo "$leaked" | head -5 >&2
-  red "FIX(no-methodology): $ref would carry our methodology files, which never go upstream. Make the"
-  red "     PR branch with  git rebase --onto upstream/main main <branch>  and push that."
-  red "     Trunk-based work for our fork only: name the branch wip/<name>."
   return 1
 }
 

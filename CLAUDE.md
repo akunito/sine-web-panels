@@ -3,11 +3,14 @@
 Plain ES-module chrome scripts, no build, no dependencies. Ships from **upstream** `dehyde/sine-web-panels` `main` (Diego is co-maintainer; the dotfiles flake pins an upstream rev). Plane project: ZEN.
 
 ## Gate
-`dev/gate` (fast, ~2 s: package validation, `node --test`, SECURITY.md sink check, tests-with-change, `git diff --check`, gate self-test) runs in the pre-push hook. `dev/gate --full` adds the real Zen smoke (~8 s, DESK/X13 only). Not enabled by default: setup once per clone with `git config core.hooksPath .githooks`, or per push `git -c core.hooksPath=.githooks push …`.
+`dev/gate` (fast, ~3 s: package validation, `node --test`, SECURITY.md sink tripwire, tests-with-change, `git diff --check`, gate self-test). `dev/gate --full` adds the real Zen smoke (~10 s, DESK/X13 only). The pre-push hook (`dev/pre-push-policy`: ref policy, then `dev/gate` on each pushed commit) is opt-in per clone: `dev/install-hook` puts it in the clone's common hooks dir so it runs whatever branch is checked out. Re-run it after the policy changes.
 
 ## Branches: methodology never goes upstream
-- Our fork's `main` (origin) = upstream `main` + methodology-only commits (`CLAUDE.md`, `.claude/`, `.githooks/`, `dev/`). Never commit mod files there directly; sync with `git merge upstream/main` (never rebase/force-push main).
-- Work in a worktree on a branch off `main`. For the upstream PR: `git rebase --onto upstream/main main <branch>`, then push it to `upstream`. The pre-push hook refuses methodology files on any ref except origin `main`, `methodology/*`, `wip/*`.
+- Our fork's `main` (origin) = upstream `main` + methodology-only commits (`CLAUDE.md`, `.claude/`, `dev/`). Mod changes never land there; sync with `git merge upstream/main` (never rebase or force-push main).
+- Work in a worktree on a branch off `origin/main`, gate it (`dev/gate`), then build the PR branch and check it:
+  `git fetch origin upstream && git rebase --onto upstream/main origin/main <branch>`
+  `git diff --name-only upstream/main <branch> -- CLAUDE.md .claude .githooks dev` must print nothing.
+- The PR head is always that rebased branch pushed to `upstream` (Diego is co-maintainer). Never open a PR from `main` or `methodology/*`, and never use GitHub's "Contribute" or "Sync fork → Discard commits" buttons on the fork.
 - No CONTRIBUTING.md upstream. PR text: short, plain, in Diego's own words; he reads it before it is posted (`~/.claude/projects/-home-akunito--dotfiles/memory/feedback_upstream_pr_process.md`).
 
 ## Rules the gate does not cover

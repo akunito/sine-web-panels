@@ -1,9 +1,13 @@
-// SECURITY.md "No data becomes script in chrome", as a check over the shipped scripts of a tree.
+// SECURITY.md "No data becomes script in chrome": a TRIPWIRE over the shipped scripts of a tree, not
+// a proof. It sees names spelled out in the source; a name built at run time is not seen. Still
+// missed after the 2026-12-12 audit: obj["inner" + "HTML"] and other computed member names, and
+// setTimeout(stringVariable). Code review still owns the property.
 //   node dev/check-chrome-sinks.mjs TREE
-// 1. Deny list: string-to-code / string-to-markup sinks and system-principal loads, outside comments.
-// 2. Pin: every setAttribute names its attribute with a string literal or a module const bound to
-//    one (never on*). The one dynamic call allowed is inside setElementAttributes, which is the
-//    helper that refuses on* (and security.test.mjs tests that refusal).
+// 1. Deny list, outside whole-line comments: string-to-code and string-to-markup sinks, any use of
+//    eval/Function, system-principal loads, indirect setAttribute.
+// 2. Direct setAttribute calls name the attribute with a string literal or a module const bound to
+//    one and used only as an attribute name (never on*). The one dynamic call allowed is the pinned line inside
+//    setElementAttributes, which refuses on* (security.test.mjs tests that refusal).
 import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
@@ -12,15 +16,19 @@ const dirs = ["scripts", "tidy-pinned-folders/scripts"];
 const files = dirs.flatMap(dir => {
   const full = join(tree, dir);
   return existsSync(full)
-    ? readdirSync(full).filter(f => /\.(mjs|js)$/.test(f) && f !== "validate-package.mjs").map(f => join(dir, f))
+    ? readdirSync(full, { recursive: true })
+      .filter(f => /\.(mjs|js)$/.test(f) && !/(^|\/)tests\//.test(f) && !/(^|\/)validate-package\.mjs$/.test(f))
+      .map(f => join(dir, f))
     : [];
 });
 
 const DENY = [
   [/\binnerHTML\b|\bouterHTML\b|insertAdjacentHTML|createContextualFragment|\bDOMParser\b/, "string-to-markup sink"],
-  [/\beval\s*\(|\bFunction\s*\(|loadSubScript|setTimeout\s*\(\s*["'`]|setInterval\s*\(\s*["'`]/, "string-to-code sink"],
-  [/\boncommand\b/, "inline command handler"],
-  [/getSystemPrincipal|addTrustedTab|openTrustedLinkIn/, "system-principal load"],
+  [/parseXULToFragment|setHTMLUnsafe|parseHTMLUnsafe|document\.write|\bsrcdoc\b/, "string-to-markup sink"],
+  [/\beval\b|\bFunction\b|\.constructor\s*\(|loadSubScript|loadFrameScript\s*\(\s*["'`]data:|setTimeout\s*\(\s*["'`]|setInterval\s*\(\s*["'`]/, "string-to-code sink"],
+  [/\boncommand\b|javascript:/i, "inline handler / javascript: URL"],
+  [/getSystemPrincipal|addTrustedTab|openTrustedLinkIn|\bnodePrincipal\b/, "system-principal load"],
+  [/setAttribute(NS|Node)?\b(?!\s*\()|\bcreateAttribute(NS)?\b/, "indirect setAttribute"],
 ];
 const HELPER_CALL = "element.setAttribute(name, String(value));";
 const problems = [];
@@ -73,9 +81,15 @@ for (const file of files) {
       if (re.test(line)) problems.push(`${file}:${n}: ${what}: ${line.trim()}`);
     }
     for (const m of line.matchAll(/\.setAttribute(NS)?\s*\(([^,)]*)(?:,([^,)]*))?/g)) {
-      const arg = (m[1] ? m[3] : m[2] ?? "").trim();
+      const arg = ((m[1] ? m[3] : m[2]) ?? "").trim();
       let name = literalName(arg);
-      if (name === null && consts.has(arg)) name = consts.get(arg);
+      // A const counts only if the name is used nowhere but its column-0 declaration and as the first
+      // argument of *Attribute(...) calls: no shadowing, parameter, reassignment or alias can rebind it.
+      if (name === null && consts.has(arg)) {
+        const all = (text.match(new RegExp(`\\b${arg}\\b`, "g")) || []).length;
+        const asName = (text.match(new RegExp(`[A-Za-z]+Attribute(?:\\?\\.)?\\(\\s*${arg}\\s*[,)]`, "g")) || []).length;
+        if (all === asName + 1) name = consts.get(arg);
+      }
       if (name !== null) {
         if (/^on/i.test(name)) problems.push(`${file}:${n}: event-handler attribute "${name}": ${line.trim()}`);
         continue;
