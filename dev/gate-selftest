@@ -3,11 +3,12 @@
 # with that check's own FIX(<check>) message; the clean fixture must pass every check.
 # Fixtures live in a throwaway git repo (never a copy of this repo).
 set -uo pipefail
+# Hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE; left set, a fixture's git init/commit acts on
+# the real repository (it replaced the index and set core.bare in another repo, 2026-12-12).
+unset $(git rev-parse --local-env-vars)
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 gate="$here/gate"
-# Hooks export these (GIT_DIR in linked worktrees): left set, every git call below would hit the
-# real repository instead of the fixture.
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_PREFIX GATE_NO_TEST GATE_INNER
+unset GIT_PREFIX GATE_NO_TEST GATE_INNER
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 t=$(mktemp -d -t gate-selftest.XXXXXX)
 trap 'rm -rf -- "$t"' EXIT

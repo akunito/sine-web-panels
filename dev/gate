@@ -6,6 +6,9 @@
 #   dev/gate check NAME ARGS     one check, for the self-test
 # Methodology files (CLAUDE.md .claude/ .githooks/ dev/) live only on our fork's main; see CLAUDE.md.
 set -uo pipefail
+# Hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE; left set, a fixture's git init/commit acts on
+# the real repository (it replaced the index and set core.bare in another repo, 2026-12-12).
+unset $(git rev-parse --local-env-vars)
 
 # Root from this script's path: hooks in linked worktrees export GIT_DIR, which makes
 # `git rev-parse --show-toplevel` unreliable.
@@ -128,6 +131,7 @@ if [ -n "$rev" ]; then
     GATE_INNER=1 "$tree/dev/gate" --rev "$rev" --range "$range" "${extra[@]}"; exit $?
   fi
 else
+  cd "$root" || exit 2
   tree=$root
   base=$(base_of HEAD)
   [ -n "$range" ] || range="$base..HEAD"
