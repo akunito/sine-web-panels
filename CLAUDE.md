@@ -3,7 +3,7 @@
 Plain ES-module chrome scripts, no build, no dependencies. Ships from **upstream** `dehyde/sine-web-panels` `main` (Diego is co-maintainer; the dotfiles flake pins an upstream rev). Plane project: ZEN.
 
 ## Gate
-`dev/gate` (fast, ~2 s: package validation, `node --test`, SECURITY.md sink check, tests-with-change, `git diff --check`, gate self-test) runs in the pre-push hook. `dev/gate --full` adds the real Zen smoke (~8 s, DESK/X13 only). Setup once per clone: `git config core.hooksPath .githooks`.
+`dev/gate` (fast, ~2 s: package validation, `node --test`, SECURITY.md sink check, tests-with-change, `git diff --check`, gate self-test) runs in the pre-push hook. `dev/gate --full` adds the real Zen smoke (~8 s, DESK/X13 only). Not enabled by default: setup once per clone with `git config core.hooksPath .githooks`, or per push `git -c core.hooksPath=.githooks push …`.
 
 ## Branches: methodology never goes upstream
 - Our fork's `main` (origin) = upstream `main` + methodology-only commits (`CLAUDE.md`, `.claude/`, `.githooks/`, `dev/`). Never commit mod files there directly; sync with `git merge upstream/main` (never rebase/force-push main).
