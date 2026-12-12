@@ -8,7 +8,7 @@ Plain ES-module chrome scripts, no build, no dependencies. Ships from **upstream
 ## Branches: methodology never goes upstream
 - Our fork's `main` (origin) = upstream `main` + methodology-only commits (`CLAUDE.md`, `.claude/`, `dev/`). Mod changes never land there; sync with `git merge upstream/main` (never rebase or force-push main).
 - Work in a worktree on a branch off `origin/main`, gate it (`dev/gate`), then build the PR branch and check it:
-  `git fetch origin upstream && git rebase --onto upstream/main origin/main <branch>`
+  `git fetch --multiple origin upstream && git rebase --onto upstream/main origin/main <branch>`
   `git diff --name-only upstream/main <branch> -- CLAUDE.md .claude .githooks dev` must print nothing.
 - The PR head is always that rebased branch pushed to `upstream` (Diego is co-maintainer). Never open a PR from `main` or `methodology/*`, and never use GitHub's "Contribute" or "Sync fork → Discard commits" buttons on the fork.
 - No CONTRIBUTING.md upstream. PR text: short, plain, in Diego's own words; he reads it before it is posted (`~/.claude/projects/-home-akunito--dotfiles/memory/feedback_upstream_pr_process.md`).

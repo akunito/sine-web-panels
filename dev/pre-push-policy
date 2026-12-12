@@ -32,7 +32,7 @@ while read -r _lref lsha rref _rsha; do
     leaked=$(git diff --name-only "$base_ref" "$lsha" -- "${paths[@]}" 2>/dev/null)
     [ -z "$leaked" ] || fail no-methodology "$(head -5 <<<"$leaked")" \
       "FIX(no-methodology): $remote $rref would carry our methodology files, which never go upstream." \
-      "     Rebuild the PR branch: git fetch origin upstream && git rebase --onto upstream/main origin/main <branch>" \
+      "     Rebuild the PR branch: git fetch --multiple origin upstream && git rebase --onto upstream/main origin/main <branch>" \
       "     then  git diff --name-only upstream/main <branch> -- CLAUDE.md .claude .githooks dev  must print nothing."
   elif [ "$rref" = refs/heads/main ]; then
     mod=$(git log --no-merges --format= --name-only "$from..$lsha" -- . ':!CLAUDE.md' ':!.claude' ':!.githooks' ':!dev' | sort -u | sed '/^$/d')
