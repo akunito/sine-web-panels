@@ -1,0 +1,2 @@
+# Zen versions the full gate passed on, one per line. Written only by `dev/gate --full --record-zen`
+# after a green run; never edit it by hand.

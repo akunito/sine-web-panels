@@ -7,15 +7,25 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 hooks="$(cd "$(git rev-parse --git-common-dir)" && pwd)/hooks"
+# Ours: it has the marker line of dev/pre-push-policy, or (hooks installed before the marker) it is
+# a version of that file committed on any ref of this clone.
+is_ours() {
+  grep -qxF '# marker: sine-web-panels dev/pre-push-policy' "$1" && return 0
+  git log --all --no-abbrev --format= --raw -- dev/pre-push-policy | awk '{ print $4 }' | grep -xF "$(git hash-object --no-filters "$1")" >/dev/null
+}
+refuse_foreign() {  # -L: a dangling symlink is somebody's hook too
+  if { [ -e "$hooks/pre-push" ] || [ -L "$hooks/pre-push" ]; } && ! is_ours "$hooks/pre-push"; then
+    echo "install-hook: $hooks/pre-push exists and is not ours; move it first" >&2; exit 1
+  fi
+}
 if [ "${1:-}" = --uninstall ]; then
+  refuse_foreign
   rm -f -- "$hooks/pre-push"
   git config --unset core.hooksPath || true
   echo "pre-push policy removed"; exit 0
 fi
 mkdir -p "$hooks"
-if [ -e "$hooks/pre-push" ] && ! cmp -s "$hooks/pre-push" "$here/pre-push-policy"; then
-  echo "install-hook: $hooks/pre-push exists and is not ours; move it first" >&2; exit 1
-fi
+refuse_foreign
 install -m 0755 "$here/pre-push-policy" "$hooks/pre-push"
 git config core.hooksPath "$hooks"
 echo "pre-push policy installed: $hooks/pre-push (core.hooksPath=$hooks)"

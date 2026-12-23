@@ -103,6 +103,10 @@ for (const file of files) {
   }
 }
 
+if (!files.length) {
+  console.error(`FIX(sinks): no shipped scripts under ${dirs.join(" or ")} of ${tree}, so nothing was checked.`);
+  process.exit(1);
+}
 if (problems.length) {
   console.error(problems.join("\n"));
   console.error("FIX(sinks): chrome code must not turn data into script (SECURITY.md). Build DOM with createElement +\n" +

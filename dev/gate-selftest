@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Negative tests for dev/gate: each case breaks exactly one thing in a clean fixture and must fail
-# with that check's own FIX(<check>) message; the clean fixture must pass every check.
-# Fixtures live in a throwaway git repo (never a copy of this repo).
+# Tests of dev/gate, dev/pre-push-policy, dev/install-hook and dev/zen-smoke on throwaway fixtures
+# (never a copy of this repo): a clean fixture passes, and a case that breaks one thing must end with
+# that check's own message and exit code. No browser: not covered here are the scripts dev/zen-smoke
+# runs inside Zen (which element it measures) and Zen's real profile; dev/gate --full runs those.
 set -uo pipefail
 # Hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE; left set, a fixture's git init/commit acts on
 # the real repository (it replaced the index and set core.bare in another repo, 2026-12-12).
@@ -9,10 +10,12 @@ set -uo pipefail
 unset $(git rev-parse --local-env-vars)
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 gate="$here/gate"
-unset GIT_PREFIX GATE_NO_TEST GATE_INNER
+unset GIT_PREFIX GATE_NO_TEST GATE_INNER XDG_RUNTIME_DIR ZEN_BIN ZEN_CHROME_DIR
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-t=$(mktemp -d -t gate-selftest.XXXXXX)
-trap 'rm -rf -- "$t" "$t.remote.git"' EXIT
+z=$(mktemp -d -t gate-selftest.XXXXXX) || { echo "selftest: cannot run: no temporary directory"; exit 2; }
+trap 'rm -rf -- "$z"' EXIT
+t="$z/repo"; mkdir "$t" "$z/tmp"
+export TMPDIR="$z/tmp" XDG_RUNTIME_DIR="$z/tmp"  # whatever a killed case leaves goes with $z
 cd "$t" || exit 1
 git init -q -b main . && git config user.email t@t && git config user.name t && git config commit.gpgsign false
 fails=0 cases=0
@@ -24,6 +27,14 @@ expect() {  # pass|fail LABEL CHECK ARGS...   (fail must print FIX(CHECK))
   if [ "$want" = pass ] && [ $rc -eq 0 ]; then return 0; fi
   if [ "$want" = fail ] && [ $rc -ne 0 ] && grep -qF "FIX($check)" <<<"$out"; then return 0; fi
   echo "selftest: expected $want with FIX($check) for '$label' (rc=$rc)"; echo "$out" | sed 's/^/  | /'
+  fails=$((fails + 1))
+}
+expect_rc() {  # RC LABEL TEXT CMD...   exact exit code, and TEXT in the output
+  local want=$1 label=$2 text=$3 out rc; shift 3
+  cases=$((cases + 1))
+  out=$(timeout 20 "$@" 2>&1); rc=$?
+  [ $rc -eq "$want" ] && grep -qF -- "$text" <<<"$out" && return 0
+  echo "selftest: expected rc=$want and '$text' for '$label' (rc=$rc)"; echo "$out" | sed 's/^/  | /'
   fails=$((fails + 1))
 }
 commit() { git add -A && git commit -qm "$1"; }
@@ -73,7 +84,10 @@ echo 'export const = ;' > scripts/a.uc.mjs; expect fail "script with a syntax er
 
 # tests
 echo 'import assert from "node:assert"; import { test } from "node:test"; test("bad", () => assert.equal(1, 2));' > scripts/tests/b.test.mjs
-expect fail "failing test" tests "$t"; rm scripts/tests/b.test.mjs
+expect fail "failing test" tests "$t"
+echo 'import { test } from "node:test"; test.skip("later", () => {});' > scripts/tests/b.test.mjs; expect fail "skipped test" tests "$t"
+echo 'import { test } from "node:test"; test.todo("later");' > scripts/tests/b.test.mjs; expect fail "todo test" tests "$t"
+rm scripts/tests/b.test.mjs; mv scripts/tests "$z/tests"; expect fail "no test files" tests "$t"; mv "$z/tests" scripts/tests
 
 # sinks: deny list, one sink per case
 sink_case "innerHTML assignment" 'node.innerHTML = title;'
@@ -120,6 +134,8 @@ sink_case "helper's dynamic line copied outside the helper" 'function leak(eleme
 }'
 clean_src
 
+mkdir "$z/empty"; expect fail "tree without shipped scripts" sinks "$z/empty"
+
 # tests-with-change
 echo 'export const b = 2;' >> scripts/a.uc.mjs; commit "source without test"
 expect fail "source commit without a test" tests-with-change upstream/main..HEAD
@@ -149,6 +165,14 @@ git checkout -q README.md
 # pre-push policy (dev/pre-push-policy), fed the hook's stdin directly; one break per case
 zero=0000000000000000000000000000000000000000
 ORIGIN=git@github.com:akunito/sine-web-panels.git UPSTREAM=git@github.com:dehyde/sine-web-panels.git
+stub_gate() {  # RC: the gate the policy finds on origin/main when the pushed branch has no dev/
+  git checkout -q --detach upstream/main && mkdir -p dev && printf '#!/bin/sh\necho "stub gate $*"; exit %s\n' "$1" > dev/gate && chmod +x dev/gate
+  commit "stub gate" && git update-ref refs/remotes/origin/main HEAD && git checkout -q main
+}
+policy_push() {  # REF URL
+  printf 'refs/heads/x %s %s %s\n' "$(git rev-parse HEAD)" "$1" "$zero" | "$here/pre-push-policy" r "$2"
+}
+export -f policy_push; export zero here
 expect_policy() {  # pass|fail LABEL CHECK REF URL
   local want=$1 label=$2 check=$3 ref=$4 url=$5 out rc
   cases=$((cases + 1))
@@ -160,7 +184,15 @@ expect_policy() {  # pass|fail LABEL CHECK REF URL
 }
 git reset -q --hard upstream/main
 echo 'export const e = 5;' >> scripts/a.uc.mjs; echo '// e' >> scripts/tests/a.test.mjs; commit "mod change"
+expect_policy fail "no gate anywhere" gate-missing refs/heads/fix/x "$UPSTREAM"
+stub_gate 1; expect_rc 1 "push refused when the gate is red" "stub gate --rev" bash -c "policy_push refs/heads/fix/x '$UPSTREAM'"
+stub_gate 2; expect_rc 1 "push refused when the gate cannot run" "stub gate --rev" bash -c "policy_push refs/heads/fix/x '$UPSTREAM'"
+stub_gate 0; expect_rc 0 "push allowed when the gate is green" "stub gate --rev" bash -c "policy_push refs/heads/fix/x '$UPSTREAM'"
 expect_policy pass "mod-only PR branch to upstream" no-methodology refs/heads/fix/x "$UPSTREAM"
+expect_rc 2 "policy without a temporary directory" "cannot run: no temporary directory" env TMPDIR=/nonexistent bash -c "policy_push refs/heads/fix/x '$UPSTREAM'"
+git checkout -q --orphan alone && commit "unrelated history"
+expect_policy fail "history without a base" no-base refs/heads/fix/x "$UPSTREAM"
+git checkout -q main
 for p in CLAUDE.md .claude/skills/x/SKILL.md .githooks/pre-push dev/gate; do
   git reset -q --hard upstream/main
   mkdir -p "$(dirname "$p")" && echo x > "$p" && commit "adds $p"
@@ -170,6 +202,14 @@ expect_policy fail "methodology on an origin wip/ branch" no-methodology refs/he
 expect_policy fail "main of a remote spelled DeHyde" no-methodology refs/heads/main git@github.com:DeHyde/sine-web-panels.git
 expect_policy pass "methodology on origin methodology/x" no-methodology refs/heads/methodology/x "$ORIGIN"
 expect_policy pass "methodology-only commit on origin main" main-methodology-only refs/heads/main "$ORIGIN"
+# No upstream/main to compare with: refuse what may become a PR, not our own refs, not a deletion.
+up=$(git rev-parse upstream/main); git update-ref -d refs/remotes/upstream/main
+git checkout -q --detach origin/main; echo y >> dev/gate; commit "feature that edits dev/"
+expect_policy fail "feature carrying dev/, no upstream/main" no-upstream refs/heads/fix/x "$ORIGIN"
+stub_gate_ref=$(git rev-parse origin/main); git checkout -q --detach "$stub_gate_ref"
+expect_policy pass "our own methodology branch, no upstream/main" no-upstream refs/heads/methodology/x "$ORIGIN"
+expect_rc 0 "deleting a branch, no upstream/main" "" bash -c "echo 'x $zero refs/heads/fix/x $up' | '$here/pre-push-policy' r '$ORIGIN'"
+git update-ref refs/remotes/upstream/main "$up"; git checkout -q main
 echo 'export const f = 6;' >> scripts/a.uc.mjs; echo '// f' >> scripts/tests/a.test.mjs; commit "mod change on main"
 expect_policy fail "mod commit on origin main" main-methodology-only refs/heads/main "$ORIGIN"
 # Sync of main: upstream gains an untested source commit, main merges it. Upstream commits are not ours to judge.
@@ -180,17 +220,286 @@ git update-ref refs/remotes/upstream/main HEAD && git checkout -q main && git me
 expect_policy pass "main after git merge upstream/main" main-methodology-only refs/heads/main "$ORIGIN"
 expect pass "range from the merge-base skips upstream's untested commit" tests-with-change "$(git merge-base HEAD upstream/main)..HEAD"
 
-# installed hook: the policy runs on a real push even when the checked-out branch has no dev/
+# installed hook: replaces our own older versions, never a foreign hook; runs on a real push even
+# when the checked-out branch has no dev/
 git init -q --bare "$t.remote.git"
 git remote add origin "$t.remote.git"
+hook="$t/.git/hooks/pre-push"; mkdir -p "$t/.git/hooks"
+git reset -q --hard upstream/main && mkdir -p dev && printf '#!/bin/sh\n# policy before the marker\n' > dev/pre-push-policy && commit "old policy"
+cp dev/pre-push-policy "$hook"
 git checkout -q -b fix/y upstream/main && echo x > CLAUDE.md && commit "leaks CLAUDE.md"
-"$here/install-hook" >/dev/null
+same_hook() { "$here/install-hook" && cmp "$hook" "$here/pre-push-policy" && echo current; }
+export -f same_hook; export hook
+expect_rc 0 "older hook of ours without the marker is replaced" "current" bash -c same_hook
+echo '# changed since' >> "$hook"
+expect_rc 0 "older hook of ours with the marker is replaced" "current" bash -c same_hook
 cases=$((cases + 1))
 out=$(git push origin fix/y 2>&1); rc=$?
 if [ $rc -eq 0 ] || ! grep -qF "FIX(no-methodology)" <<<"$out" || git --git-dir="$t.remote.git" rev-parse -q --verify refs/heads/fix/y >/dev/null; then
   echo "selftest: installed hook let fix/y through (rc=$rc)"; echo "$out" | sed 's/^/  | /'; fails=$((fails + 1))
 fi
-rm -rf -- "$t.remote.git"
+printf '#!/bin/sh\necho foreign\n' > "$hook"
+expect_rc 1 "foreign hook is refused" "is not ours" "$here/install-hook"
+expect_rc 1 "uninstall refuses a foreign hook" "is not ours" "$here/install-hook" --uninstall
+expect_rc 0 "foreign hook is left alone" "echo foreign" cat "$hook"
+rm "$hook"; ln -s "$z/nowhere" "$hook"
+expect_rc 1 "dangling symlink is refused" "is not ours" "$here/install-hook"
+rm "$hook"; "$here/install-hook" >/dev/null
+expect_rc 0 "uninstall removes our hook" "gone" bash -c '"$here/install-hook" --uninstall && [ ! -e "$hook" ] && echo gone'
 
+# --- independent cases, a few at once ---------------------------------------
+par() {  # CMD...: one case in a subshell with its own directory $d
+  while [ "$(jobs -rp | wc -l)" -ge 4 ]; do wait -n; done
+  cases=$((cases + 1))
+  local o="$z/par.$cases"; d="$z/d.$cases"; mkdir "$d"
+  ( fails=0; "$@"; exit $fails ) >"$o" 2>&1 || touch "$o.bad" &
+}
+
+# zen: the runner, with a stub smoke that exits with the number in the drive's name
+cat > "$z/smoke" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" != --version ] || { echo "$STUB_VERSION"; exit; }
+rc=0
+for a in "$@"; do case "$a" in *.js) rc=${a##*-}; rc=${rc%.js}; [[ " $* " = *" --strict-drive "* ]] || rc=9 ;; esac; done
+echo x >"$XDG_RUNTIME_DIR/on.$$"
+if [ -n "${STUB_HANG:-}" ]; then
+  trap 'mv "$XDG_RUNTIME_DIR/on.$$" "$XDG_RUNTIME_DIR/cleaned.$$"; exit 143' TERM
+  sleep 15 >/dev/null 2>&1 & wait
+fi
+find "$XDG_RUNTIME_DIR" -name 'on.*' | wc -l >>"$XDG_RUNTIME_DIR/load"
+sleep 0.15; rm "$XDG_RUNTIME_DIR/on.$$"
+echo "zen-smoke: stub $rc" >&2; exit "$rc"
+EOF
+chmod +x "$z/smoke"
+zen_case() {  # RC LABEL TEXT DRIVE...
+  local rc=$1 label=$2 text=$3; shift 3
+  mkdir "$d/drives"
+  [ $# = 0 ] || (cd "$d/drives" && touch "$@")
+  expect_rc "$rc" "$label" "$text" env XDG_RUNTIME_DIR="$d" "$gate" check zen "$t" "$z/smoke" "$d/drives"
+}
+zen_load() {
+  zen_case 0 "all drives pass" "ok     drive-d-0" a-0.js b-0.js c-0.js d-0.js e-0.js
+  [ "$(sort -n "$d/load" | tail -1)" = 3 ] || { echo "selftest: expected 3 Zens at once at most and at least once, got $(sort -n "$d/load" | tail -1)"; fails=1; }
+}
+par zen_case 1 "no drives" "FIX(zen): no drives"
+par zen_load
+par zen_case 1 "one drive red" "RED    drive-b-1" a-0.js b-1.js
+par zen_case 2 "one drive cannot run" "CANNOT RUN drive-b-2" a-0.js b-2.js
+par zen_case 1 "red wins over cannot run" "RED    drive-a-1" a-1.js b-2.js
+par zen_case 2 "a run that died without a verdict" "CANNOT RUN drive-a-137" a-137.js
+stop_gate() {  # SIGNAL: stop a gate with three hanging smokes; all three must have cleaned up
+  mkdir "$d/drives"; touch "$d/drives/a-0.js" "$d/drives/b-0.js"
+  # A background job of a script starts with SIGINT ignored, hence env --default-signal.
+  STUB_HANG=1 XDG_RUNTIME_DIR="$d" env --default-signal=INT "$gate" check zen "$t" "$z/smoke" "$d/drives" & local p=$!
+  until [ "$(find "$d" -name 'on.*' | wc -l)" = 3 ]; do sleep 0.05; done
+  kill "-$1" $p; wait $p; local rc=$?
+  echo "cleaned $(find "$d" -name 'cleaned.*' | wc -l)"; return $rc
+}
+export -f stop_gate; export z t gate
+stop_case() { export d; expect_rc "$1" "gate stopped by $2" "cleaned 3" bash -c "stop_gate $2"; }
+par stop_case 130 INT
+par stop_case 143 TERM
+
+# zen-versions: the note on the verdict line, and the record step
+versions() { printf '# header\n1.22.1b\n1.27.1b\n' > "$d/versions"; }
+note() { versions; expect_rc 0 "$1" "$2" env STUB_VERSION="$3" "$gate" check zen-note "$d/versions" "$z/smoke"; }
+par note "Zen not on record (prefix of one that is)" "WARNING Zen 1.27.1 has no green --full on record (recorded: 1.22.1b 1.27.1b)" 1.27.1
+recorded() {
+  versions; local out; out=$(STUB_VERSION=1.27.1b "$gate" check zen-note "$d/versions" "$z/smoke" 2>&1)
+  [ -z "$out" ] || { echo "selftest: recorded Zen still warns: $out"; fails=1; }
+  "$gate" check record-zen "$d/versions" 1.22.1b; "$gate" check record-zen "$d/versions" 1.28b
+  [ "$(paste -sd' ' "$d/versions")" = "# header 1.22.1b 1.27.1b 1.28b" ] || { echo "selftest: record-zen wrote:"; cat "$d/versions"; fails=1; }
+}
+par recorded
+mkdir "$z/min" "$z/min-node"
+for c in bash env git dirname mktemp rm grep paste timeout; do ln -s "$(command -v $c)" "$z/min/$c"; done
+cp -P "$z/min/"* "$z/min-node/"; ln -s "$(command -v node)" "$z/min-node/node"
+par expect_rc 0 "no Zen on this machine" "Zen version not compared: no zen-beta/zen on PATH" env PATH="$z/min" "$gate" check zen-note /dev/null
+par expect_rc 0 "Zen that does not answer" "Zen version not compared: $z/smoke did not answer --version" env STUB_VERSION= ZEN_BIN="$z/smoke" "$gate" check zen-note /dev/null
+
+# the driver: whole gates on a small repository whose dev/ links to this gate and stubs the smoke
+# and the self-test; one break per case, and exactly that step must be named on the verdict line
+f="$z/drv"; mkdir -p "$f/scripts/tests" "$f/assets" "$f/dev/drives"
+(
+  cd "$f" || exit 1
+  cp "$t/theme.json" "$t/a.css" . && cp "$t/scripts/validate-package.mjs" scripts/ && cp "$t/scripts/tests/a.test.mjs" scripts/tests/
+  clean_src; echo '[]' > preferences.json; echo '# docs' > README.md; echo x > assets/x
+  git init -q --template= -b main . && git config user.email t@t && git config user.name t
+  commit base && git update-ref refs/remotes/upstream/main HEAD
+  ln -s "$here/gate" "$here/check-chrome-sinks.mjs" dev/
+  printf '#!/bin/sh\n[ ! -e "$(dirname "$0")/selftest-red" ]\n' > dev/gate-selftest
+  printf '#!/bin/sh\n[ "$1" != --version ] || { echo 1.27.1b; exit 0; }\nexit "$(cat "$(dirname "$0")/smoke-rc")"\n' > dev/zen-smoke
+  chmod +x dev/gate-selftest dev/zen-smoke
+  echo 0 > dev/smoke-rc; touch dev/drives/a.js; echo '# none' > dev/zen-versions
+) || { echo "selftest: driver fixture not built"; exit 1; }
+git init -q --template= "$z/decoy"
+drv() {  # RC LABEL TEXT BREAK CMD...
+  local rc=$1 label=$2 text=$3 break=$4; shift 4
+  cp -r "$f/." "$d" && cd "$d" && eval "$break" || { echo "selftest: bad case $label"; fails=1; return; }
+  export XDG_RUNTIME_DIR="$d"
+  expect_rc "$rc" "driver: $label" "$text" "$@"
+}
+broken='echo "export const = ;" >> scripts/a.uc.mjs'
+par drv 0 "clean, full" "gate: pass (full" : dev/gate --full
+par drv 1 "package" "gate: FAILED: package (" 'echo "{}" > theme.json' dev/gate
+par drv 1 "tests" "gate: FAILED: tests (" 'echo "throw 1;" > scripts/tests/b.test.mjs' dev/gate
+par drv 1 "sinks" "gate: FAILED: sinks (" 'echo "node.innerHTML = title;" >> scripts/a.uc.mjs' dev/gate
+par drv 1 "tests-with-change" "gate: FAILED: tests-with-change (" 'echo "export const b = 2;" >> scripts/a.uc.mjs; git commit -qam x' dev/gate
+par drv 1 "whitespace" "gate: FAILED: whitespace (" 'echo "x " >> README.md' dev/gate
+par drv 1 "gate-selftest" "gate: FAILED: gate-selftest (" 'touch dev/selftest-red' dev/gate
+par drv 1 "zen red" "gate: FAILED: zen (" 'echo 1 > dev/smoke-rc' dev/gate --full
+par drv 2 "zen cannot run" "gate: CANNOT RUN: zen (" 'echo 2 > dev/smoke-rc' dev/gate --full
+record='dev/gate --full --record-zen; rc=$?; echo "versions: $(tail -n 1 dev/zen-versions)"; exit $rc'
+par drv 0 "record when green" "versions: 1.27.1b" : bash -c "$record"
+par drv 1 "no record when red" "versions: # none" 'echo 1 > dev/smoke-rc' bash -c "$record"
+par drv 2 "no record when it cannot run" "versions: # none" 'echo 2 > dev/smoke-rc' bash -c "$record"
+par drv 2 "--record-zen without --full" "--record-zen needs --full" : dev/gate --record-zen
+par drv 2 "--record-zen with --tree" "--record-zen needs --full" : dev/gate --full --record-zen --tree .
+par drv 2 "--record-zen with --range" "--record-zen needs --full" : dev/gate --full --record-zen --range HEAD..HEAD
+par drv 2 "--record-zen with GATE_NO_TEST" "--record-zen needs --full" : env GATE_NO_TEST=x dev/gate --full --record-zen
+par drv 2 "--tree with --rev" "--tree and --rev exclude each other" : dev/gate --tree . --rev HEAD
+par drv 2 "no node" "node not on PATH" : env PATH="$z/min" dev/gate
+par drv 2 "no python3" "python3 not on PATH" : env PATH="$z/min-node" dev/gate
+par drv 2 "no temporary directory" "CANNOT RUN: no temporary directory" : env TMPDIR=/nonexistent dev/gate
+par drv 2 "evidence cannot be written" "gate: CANNOT RUN: zen (" : env XDG_RUNTIME_DIR=/nonexistent dev/gate --full
+par drv 2 "no upstream/main or origin/main" "no merge-base" 'git update-ref -d refs/remotes/upstream/main' dev/gate
+par drv 0 "git variables of a hook" "gate: pass (fast" : env GIT_DIR="$z/decoy/.git" GIT_INDEX_FILE="$z/decoy/.git/index" dev/gate
+par drv 1 "broken commit under a fixed working tree" "gate: FAILED: package (" "$broken; git commit -qam x; git show HEAD~1:scripts/a.uc.mjs > scripts/a.uc.mjs" dev/gate --rev HEAD --range HEAD..HEAD
+par drv 0 "good commit under a broken working tree, from a subdirectory" "gate: pass (fast" "$broken" env -C scripts ../dev/gate --rev HEAD --range HEAD..HEAD
+par drv 7 "a commit with its own gate is judged by it" "own gate --full" \
+  'rm -r dev; mkdir dev; printf "#!/bin/sh\nfor a; do :; done; echo own gate \$a; exit 7\n" > dev/gate; chmod +x dev/gate; git add dev; git commit -qm own' "$f/dev/gate" --full --rev HEAD
+
+# dev/zen-smoke from end to end with a stub Xvfb and a Zen that is this Marionette server
+verdict_fields='"rail": true, "buttons": 1, "panelTab": true, "panelUrl": "https://example.com/", "panelDocument": "https://example.com/", "panelLoading": false, "remoteType": "webIsolated=https://example.com", "active": true,
+ "geometry": {"side": "right", "settled": true, "rail": {"left": 1238, "top": 6, "right": 1274, "bottom": 864}, "panel": {"left": 804, "top": 14, "right": 1224, "bottom": 856}, "window": {"width": 1280, "height": 870}}'
+echo "{$verdict_fields}" > "$z/open.json"
+echo "{$verdict_fields, \"afterClose\": {\"inStrip\": false, \"selectedIsPanel\": false}, \"drive\": {\"pass\": true}}" > "$z/good.json"
+mkdir -p "$z/bin" "$z/bin-norm" "$z/bin-deadx" "$z/chrome/JS"
+printf '#!/bin/sh\necho 77 >&3\nexec sleep 30\n' > "$z/bin/Xvfb"
+ln -s "$z/bin/Xvfb" "$z/bin-norm/Xvfb"
+printf '#!/bin/sh\ncase "$3" in */zen-smoke.??????) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v rm)" > "$z/bin-norm/rm"
+cat > "$z/zen" <<'EOF'
+#!/usr/bin/env python3
+import json, os, socket, sys, time
+mode, prof, here = os.environ["FAKE"], sys.argv[2], os.path.dirname(os.path.abspath(__file__))
+open(os.path.join(os.environ["TMPDIR"], "zen.pid"), "w").write(str(os.getpid()))
+if mode == "exits":
+    sys.exit(1)
+if mode == "hangs":
+    time.sleep(30)
+s = socket.create_server(("127.0.0.1", 0))
+s.settimeout(20)
+open(prof + "/MarionetteActivePort", "w").write(str(s.getsockname()[1]))
+c, _ = s.accept()
+c.settimeout(20)
+c.sendall(b"2:{}")
+buf = b""
+while True:
+    while b":" not in buf or len(buf.split(b":", 1)[1]) < int(buf.split(b":", 1)[0]):
+        data = c.recv(65536)
+        if not data and mode == "stays":
+            time.sleep(30)
+        if not data or mode == "closes":
+            sys.exit(0)
+        buf += data
+    n, rest = buf.split(b":", 1)
+    msg, buf = json.loads(rest[:int(n)]), rest[int(n):]
+    err, val, script = None, None, (msg[3] or {}).get("script")
+    if msg[2] == "WebDriver:TakeScreenshot":
+        val = ""
+    elif not isinstance(script, str):
+        pass
+    elif "return ev;" in script:
+        val = json.load(open(here + "/open.json"))
+        if mode == "neterror":
+            val["panelDocument"] = "about:neterror?e=proxyConnectFailure"
+    elif "tabKept" in script:
+        val = {"inStrip": False, "selectedIsPanel": False}
+    elif "a drive" in script:
+        err = {"error": "script timeout", "message": "Timed out after 90000 ms"}
+    else:
+        val = mode not in ("nowindow", "stays")
+    out = json.dumps([1, msg[1], err, {"value": val}]).encode()
+    c.sendall(str(len(out)).encode() + b":" + out)
+EOF
+printf '#!/bin/sh\necho 77 >&3\n' > "$z/bin-deadx/Xvfb"
+chmod +x "$z/bin/Xvfb" "$z/bin-deadx/Xvfb" "$z/bin-norm/rm" "$z/zen"
+smk() {  # RC LABEL TEXT FAKE ARGS...
+  local rc=$1 label=$2 text=$3 fake=$4; shift 4
+  expect_rc "$rc" "smoke: $label" "$text" env PATH="${BIN:-$z/bin}:$PATH" TMPDIR="${SMK_TMP-$d}" FAKE="$fake" ZEN_BIN="$z/zen" ZEN_CHROME_DIR="${SMK_CHROME:-$z/chrome}" \
+    "$here/zen-smoke" --tree "$f" --out "$d/out" "$@"
+}
+echo '// a drive' > "$z/slow.js"
+par smk 0 "good run" '"pass": true' good
+par smk 2 "Zen exits at launch" "exited before Marionette listened" exits
+par smk 2 "Zen closes the connection during setup" "closed the Marionette connection" closes
+par smk 2 "no browser window" "Marionette sees no browser window" nowindow
+quick() { local t0=$SECONDS; "$@"; [ $((SECONDS - t0)) -lt 8 ] || { echo "selftest: '$3' took $((SECONDS - t0)) s"; fails=1; }; }
+par quick smk 2 "no wait for a Zen that stays after a cannot-run" "Marionette sees no browser window" stays
+par smk 2 "error page still gives a verdict in the evidence" '"pass": false' neterror
+par smk 2 "error page in the panel" "cannot run: the panel's page did not load: about:neterror" neterror
+par smk 1 "drive over the script limit" "FIX(drive): the drive failed: {\"pass\": false, \"error\": \"TIMEOUT" good --drive "$z/slow.js"
+par smk 2 "evidence cannot be written" "cannot write evidence" good --out /proc/none
+par smk 2 "tree without a mod" "has no theme.json" good --tree "$z"
+SMK_CHROME="$z" par smk 2 "no Sine profile" "no Zen profile with Sine" good
+SMK_TMP=/nonexistent par smk 2 "no temporary directory" "cannot run: no temporary directory" good
+BIN="$z/bin-norm" par smk 0 "profile that cannot be deleted keeps the exit code" "WARNING could not delete the profile" good
+BIN="$z/bin-deadx" par smk 0 "Xvfb already gone at cleanup keeps the exit code" '"pass": true' good
+par expect_rc 2 "ZEN_BIN names nothing" "ZEN_BIN=/nonexistent" env ZEN_BIN=/nonexistent "$here/zen-smoke"
+stop_smoke() {  # SIGNAL: stop a smoke whose Zen hangs; Zen and the profile must be gone
+  PATH="$z/bin:$PATH" TMPDIR="$d" FAKE=hangs ZEN_BIN="$z/zen" ZEN_CHROME_DIR="$z/chrome" env --default-signal=INT "$here/zen-smoke" --tree "$f" --out "$d/out" & local p=$!
+  until [ -s "$d/zen.pid" ]; do sleep 0.05; done
+  kill "-$1" $p; wait $p; local rc=$?
+  kill -0 "$(cat "$d/zen.pid")" 2>/dev/null && { echo "Zen still runs"; rc=99; }
+  pgrep -f "zen-smoke-client.py run $d/" >/dev/null && { echo "the client still runs"; rc=99; }
+  echo "profiles left: $(find "$d" -maxdepth 1 -name 'zen-smoke.*' | wc -l)"; return $rc
+}
+export -f stop_smoke; export f
+stop_smoke_case() { export d; expect_rc "$1" "smoke stopped by $2" "profiles left: 0" bash -c "stop_smoke $2 2>&1 | grep -v '^$'; exit \${PIPESTATUS[0]}"; }
+par stop_smoke_case 130 INT
+par stop_smoke_case 143 TERM
+
+# smoke verdict: the good evidence passes, one break per case fails with that check's name
+verdict() {  # RC LABEL TEXT PYTHON-STATEMENT-ON-ev [ARG]
+  python3 -I -c 'import json, sys; ev = json.load(open(sys.argv[1])); exec(sys.argv[2]); json.dump(ev, open(sys.argv[3], "w"))' "$z/good.json" "$4" "$d/ev.json" || { echo "selftest: bad case $2"; fails=1; }
+  expect_rc "$1" "$2" "$3" python3 -I "$here/zen-smoke-client.py" judge "$d/ev.json" ${5:+"$5"}
+}
+par verdict 0 "good evidence" "" 'pass' --strict-drive
+par verdict 0 "good evidence, rail on the left" "" 'g = ev["geometry"]; g["side"] = "left"; g["rail"].update(left=6, right=42); g["panel"].update(left=54, right=474)'
+par verdict 1 "panel over the rail (Zen 1.27.1b, 2026-12-23)" "FIX(geometry): panel covers the rail by 36x842" 'ev["geometry"]["panel"].update(left=854, right=1274)'
+par verdict 1 "panel at the far side" "FIX(geometry): panel sits on the left" 'ev["geometry"]["panel"].update(left=6, right=426)'
+par verdict 1 "rail at the far side" "FIX(geometry): rail sits on the left" 'ev["geometry"]["rail"].update(left=6, right=42)'
+par verdict 1 "panel past the window edge" "FIX(geometry): panel is outside the window" 'ev["geometry"]["panel"].update(bottom=900)'
+par verdict 1 "panel without size" "FIX(geometry): panel has no size" 'ev["geometry"]["panel"].update(left=1224)'
+par verdict 1 "still moving" "FIX(geometry): rail or panel still moving" 'ev["geometry"]["settled"] = False'
+par verdict 1 "unknown side" "FIX(geometry): rail side is None" 'ev["geometry"]["side"] = None'
+par verdict 1 "geometry never measured" "FIX(geometry): not measured" 'del ev["geometry"]'
+par verdict 1 "script error" "FIX(smoke-error)" 'ev["error"] = "x"'
+par verdict 1 "no rail" "FIX(rail)" 'ev["rail"] = False'
+par verdict 1 "no button" "FIX(buttons)" 'ev["buttons"] = 0'
+par verdict 1 "no panel tab" "FIX(panel-tab)" 'ev["panelTab"] = False'
+par verdict 1 "wrong page" "FIX(panel-url)" 'ev["panelUrl"] = "about:blank"'
+par verdict 1 "page never replaced about:blank" "FIX(panel-document)" 'ev["panelDocument"] = "about:blank"'
+par verdict 1 "host that only starts like ours" "FIX(panel-url)" 'ev["panelUrl"] = ev["panelDocument"] = "https://example.com.evil.org/"'
+par verdict 1 "document host that only starts like ours" "FIX(panel-document)" 'ev["panelDocument"] = "https://example.com.evil.org/"'
+par verdict 1 "error page of a wrong address is not a load problem" "FIX(panel-document)" 'ev["panelUrl"] = "https://wrong.invalid/"; ev["panelDocument"] = "about:neterror?e=dnsNotFound"'
+par verdict 1 "error page and the panel over the rail" "FIX(geometry): panel covers" 'ev["panelDocument"] = "about:neterror?e=dnsNotFound"; ev["geometry"]["panel"].update(left=854, right=1274)'
+par verdict 2 "page still loading" "still loading after" 'ev["panelDocument"] = "about:blank"; ev["panelLoading"] = True'
+par verdict 1 "not isolated" "FIX(isolation)" 'ev["remoteType"] = "web"'
+par verdict 1 "button not active" "FIX(active)" 'ev["active"] = False'
+par verdict 1 "close failed" "FIX(close-error)" 'ev["afterClose"]["error"] = "x"'
+par verdict 1 "closed tab in the strip" "FIX(close-strip)" 'ev["afterClose"]["inStrip"] = True'
+par verdict 1 "closed tab still selected" "FIX(close-selection)" 'ev["afterClose"]["selectedIsPanel"] = True'
+par verdict 1 "drive says no" "FIX(drive)" 'ev["drive"] = {"pass": False}'
+par verdict 0 "ad-hoc drive without a verdict" "" 'ev["drive"] = {"x": 1}'
+par verdict 1 "gated drive without a verdict" "FIX(drive-verdict)" 'ev["drive"] = {"x": 1}' --strict-drive
+par verdict 1 "gated drive that returns nothing" "FIX(drive-verdict)" 'ev["drive"] = None' --strict-drive
+par verdict 1 "drive verdict that is not a boolean" "FIX(drive-verdict)" 'ev["drive"] = {"pass": "no"}'
+
+wait
+for o in "$z"/par.*.bad; do
+  [ -e "$o" ] || continue
+  cat "${o%.bad}"; fails=$((fails + 1))
+done
 if [ $fails -gt 0 ]; then echo "selftest: $fails of $cases expectation(s) broken"; exit 1; fi
-echo "selftest: $cases cases, every check fails on its own bad fixture"
+echo "selftest: $cases cases on fixtures behave (checks, gate driver, pre-push policy, hook install, smoke with a stub Zen; no real browser)"

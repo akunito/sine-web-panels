@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# The one gate. Fast tier runs in the pre-push hook; --full adds the real Zen smoke (DESK/X13).
+# The one gate. Fast tier runs in the pre-push hook; --full adds the real Zen (DESK/X13).
 #   dev/gate                     working tree + commits BASE..HEAD (BASE = merge-base with upstream/main)
-#   dev/gate --full              ... plus dev/zen-smoke
+#   dev/gate --full              ... plus dev/zen-smoke, alone and once per dev/drives/*.js
+#   dev/gate --full --record-zen ... and, only if all of it is green, write that Zen into dev/zen-versions
+#   dev/gate --tree DIR          the working tree of another worktree, judged by this gate (edit loop)
 #   dev/gate --rev SHA --range A..B   the committed tree of SHA, extracted with git archive
 #                                (dev/pre-push-policy, the pre-push hook installed by dev/install-hook)
 #   dev/gate check NAME ARGS     one check, for the self-test
+# Exit: 0 green, 1 red, 2 cannot run (reason printed; red wins when both happen). ZEN_BIN: see dev/zen-smoke.
 # Methodology files (CLAUDE.md .claude/ dev/) live only on our fork's main; see CLAUDE.md.
 set -uo pipefail
 # Hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE; left set, a fixture's git init/commit acts on
@@ -28,7 +31,7 @@ base_of() {  # REV
   for r in upstream/main origin/main; do
     git rev-parse -q --verify "$r^{commit}" >/dev/null && { git merge-base "$1" "$r"; return; }
   done
-  git rev-parse "$1"
+  return 1
 }
 
 # --- checks: each names its fix on failure --------------------------------
@@ -50,12 +53,18 @@ check_tests() {  # DIR
   [ ${#files[@]} -gt 0 ] || { red "FIX(tests): no test files under scripts/tests/"; return 1; }
   # Measured 2026-10-02 (DESK_W11): a failing assert.deepEqual over the fake chrome window
   # serialises the circular fake DOM and ran WSL out of memory. The cap kills node, not WSL.
-  if ! (cd "$d" && NODE_OPTIONS=--max-old-space-size=512 timeout 120 node --test "${files[@]}" >"$tmp/tests.log" 2>&1); then
+  # The reporter is named because node 22 writes TAP when stdout is not a terminal (24 does not),
+  # and the counts below are read from the spec format.
+  if ! (cd "$d" && NODE_OPTIONS=--max-old-space-size=512 timeout 120 node --test --test-reporter=spec "${files[@]}" >"$tmp/tests.log" 2>&1); then
     grep -E '^not ok|✖|Error' "$tmp/tests.log" | head -40 >&2
     red "FIX(tests): make node --test pass. Assert on labels/ids, never deepEqual on fake DOM objects."
     return 1
   fi
-  grep -E '^ℹ (tests|pass|fail) ' "$tmp/tests.log" | tr '\n' ' '; echo
+  grep -E '^ℹ (tests|pass|fail|skipped|todo) ' "$tmp/tests.log" | tr '\n' ' '; echo
+  if ! grep -qE '^ℹ pass [1-9]' "$tmp/tests.log" || ! grep -qx 'ℹ skipped 0' "$tmp/tests.log" || ! grep -qx 'ℹ todo 0' "$tmp/tests.log"; then
+    red "FIX(tests): every test must run: no skip, no todo, more than zero passing."
+    return 1
+  fi
 }
 
 check_sinks() {  # DIR
@@ -91,49 +100,132 @@ check_whitespace() {  # FROM [TO]  (changes since FROM; worktree when no TO; old
   return 1
 }
 
+ZEN_JOBS=3  # Zens at once
+check_zen() {  # TREE [SMOKE DRIVES]  (the self-test passes a stub SMOKE and its own DRIVES)
+  local tree=$1 smoke=${2:-$here/zen-smoke} drives=${3:-$here/drives} ev f n rc red=0 cannot=0
+  shopt -s nullglob
+  local files=("$drives"/*.js)
+  shopt -u nullglob
+  [ ${#files[@]} -gt 0 ] || { red "FIX(zen): no drives in $drives; the base smoke covers one state only (docked rail, default side)."; return 1; }
+  ev="${XDG_RUNTIME_DIR:-/tmp}/zen-smoke-evidence"
+  mkdir -p "$ev" && ev=$(mktemp -d "$ev/full-$(date +%Y%m%d-%H%M%S).XXXX") || { red "FIX(zen): cannot write evidence under $ev"; return 2; }
+  local names=(base)
+  for f in "${files[@]}"; do n=$(basename "$f" .js); names+=("drive-$n"); done
+  for n in "${names[@]}"; do
+    while [ "$(jobs -rp | wc -l)" -ge $ZEN_JOBS ]; do wait -n; done
+    mkdir -p "$ev/$n"
+    (
+      # Stopping the gate stops the smoke, which then ends its own Zen and Xvfb.
+      pid=""; trap 'kill "$pid" 2>/dev/null; wait "$pid"; exit 143' TERM
+      t0=$SECONDS; args=()
+      [ "$n" = base ] || args=(--drive "$drives/${n#drive-}.js" --strict-drive)
+      "$smoke" --tree "$tree" --out "$ev/$n" "${args[@]}" >"$ev/$n/evidence.json" 2>"$ev/$n/stderr.log" &
+      pid=$!; wait "$pid"
+      echo "$? $((SECONDS - t0))" >"$ev/$n/rc"
+    ) &
+  done
+  wait
+  for n in "${names[@]}"; do
+    f=""; rc=""
+    [ -f "$ev/$n/rc" ] && read -r rc f <"$ev/$n/rc"
+    case "$rc" in
+      0) echo "  ok     $n (${f}s)" ;;
+      1) red "  RED    $n (${f}s)"; red=1 ;;
+      *) red "  CANNOT RUN $n (exit ${rc:-none})"; cannot=1 ;;
+    esac
+    [ "$rc" = 0 ] || grep '^zen-smoke: ' "$ev/$n/stderr.log" | sed 's/^/         /' >&2
+  done
+  echo "  evidence: $ev"
+  if [ $red = 1 ]; then red "FIX(zen): the mod or a drive failed in the real Zen: read evidence.json and the PNGs of the RED runs."; return 1; fi
+  if [ $cannot = 1 ]; then red "FIX(zen): not every Zen run happened, so nothing is proved."; return 2; fi
+}
+
+# dev/zen-versions, one version per line. A mismatch warns and never fails: the
+# hook judges a commit, and no commit is at fault for this machine's Zen (nor could a PR branch,
+# which has no dev/, clear it). It goes on the verdict line so it is not lost above the output.
+zen_note() {  # VERSIONS_FILE [SMOKE]: prints nothing when the Zen here is on record
+  local v known
+  # The reason tells a machine without Zen from a Zen that does not answer.
+  if ! v=$("${2:-$here/zen-smoke}" --version 2>&1); then echo "Zen version not compared: ${v#zen-smoke: cannot run: }"; return; fi
+  known=$(grep -E '^[0-9]' "$1" 2>/dev/null | paste -sd' ')
+  grep -qxF -- "$v" "$1" 2>/dev/null || echo "WARNING Zen $v has no green --full on record (recorded: ${known:-none}); run dev/gate --full, then record it with --record-zen"
+}
+record_zen() {  # VERSIONS_FILE VERSION
+  grep -qxF -- "$2" "$1" || echo "$2" >>"$1"
+}
+
 # --- driver ---------------------------------------------------------------
-tmp=$(mktemp -d -t gate.XXXXXX)
+tmp=$(mktemp -d -t gate.XXXXXX) || { red "gate: CANNOT RUN: no temporary directory"; exit 2; }
 trap 'rm -rf -- "$tmp"' EXIT
+stop() {  # EXIT_CODE: end our own background jobs, and only those, and wait for their cleanup
+  local pids; trap '' INT TERM
+  mapfile -t pids < <(jobs -p)
+  [ ${#pids[@]} = 0 ] || kill -TERM "${pids[@]}" 2>/dev/null
+  wait; red "gate: stopped"; exit "$1"
+}
+# Only the zen step runs in the background: in any other step these act when the current step ends.
+trap 'stop 130' INT
+trap 'stop 143' TERM
 
 if [ "${1:-}" = check ]; then
   name=$2; shift 2
-  "check_${name//-/_}" "$@"; exit $?
+  case "$name" in zen-note|record-zen) ;; *) name="check_$name" ;; esac
+  "${name//-/_}" "$@"; exit $?
 fi
 
-full=0 rev="" range=""
+full=0 rev="" range="" tree="" record=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --full) full=1; shift ;;
-    --rev) rev=$2; shift 2 ;;
-    --range) range=$2; shift 2 ;;
-    *) echo "usage: dev/gate [--full] [--rev SHA --range A..B] | dev/gate check NAME ARGS" >&2; exit 2 ;;
+    --record-zen) record=1; shift ;;
+    --rev|--range|--tree)
+      [ -n "${2:-}" ] || { red "gate: CANNOT RUN: $1 needs a value"; exit 2; }
+      case "$1" in --rev) rev=$2 ;; --range) range=$2 ;; --tree) tree=$2 ;; esac
+      shift 2 ;;
+    *) echo "usage: dev/gate [--full [--record-zen]] [--tree DIR | --rev SHA --range A..B] | dev/gate check NAME ARGS" >&2; exit 2 ;;
   esac
 done
-command -v node >/dev/null || { red "node not on PATH (dotfiles declares it on DESK/X13/W11)"; exit 2; }
+for c in node python3; do
+  command -v $c >/dev/null || { red "gate: CANNOT RUN: $c not on PATH (dotfiles declares it on DESK/X13/W11)"; exit 2; }
+done
+[ -z "$tree" ] || [ -z "$rev" ] || { red "gate: CANNOT RUN: --tree and --rev exclude each other"; exit 2; }
+# The record speaks about the tree it is committed with.
+if [ $record = 1 ] && { [ $full = 0 ] || [ -n "$tree$rev$range${GATE_NO_TEST:-}" ]; }; then
+  red "gate: CANNOT RUN: --record-zen needs --full on this working tree (no --tree, --rev, --range or GATE_NO_TEST)"; exit 2
+fi
+no_base="gate: CANNOT RUN: no merge-base with upstream/main or origin/main; run git fetch --multiple origin upstream"
 
 if [ -n "$rev" ]; then
+  # git archive exports only the current directory's part of the tree.
+  top=$(git rev-parse --show-toplevel) && cd "$top" || { red "gate: CANNOT RUN: not in a git work tree"; exit 2; }
   tree="$tmp/tree"; mkdir -p "$tree"
-  git archive "$rev" | tar -x -C "$tree" || { red "git archive $rev failed"; exit 2; }
-  [ -n "$range" ] || range="$(base_of "$rev")..$rev"
+  git archive "$rev" | tar -x -C "$tree" || { red "gate: CANNOT RUN: git archive $rev failed"; exit 2; }
+  if [ -z "$range" ]; then base=$(base_of "$rev") || { red "$no_base"; exit 2; }; range="$base..$rev"; fi
   ws=("${range%%..*}" "$rev")
   # A pushed commit that carries its own gate is judged by that gate, not by this checkout's.
   if [ -z "${GATE_INNER:-}" ] && [ -x "$tree/dev/gate" ] && ! diff -rq "$tree/dev" "$here" >/dev/null; then
     echo "gate: using the pushed commit's own dev/gate"
     extra=(); [ $full = 1 ] && extra=(--full)
-    GATE_INNER=1 "$tree/dev/gate" --rev "$rev" --range "$range" "${extra[@]}"; exit $?
+    GATE_INNER=1 "$tree/dev/gate" --rev "$rev" --range "$range" "${extra[@]}" &
+    wait $!; exit $?
   fi
 else
-  cd "$root" || exit 2
-  tree=$root
-  base=$(base_of HEAD)
+  cd "${tree:-$root}" || exit 2
+  tree=$PWD
+  base=$(base_of HEAD) || { red "$no_base"; exit 2; }
   [ -n "$range" ] || range="$base..HEAD"
   ws=("$base")
 fi
 
-fails=()
+fails=() cannot=()
 step() {  # NAME CMD...
-  local name=$1 t0=$SECONDS; shift
-  if "$@"; then echo "ok   $name ($((SECONDS - t0))s)"; else red "FAIL $name"; fails+=("$name"); fi
+  local name=$1 t0=$SECONDS rc=0; shift
+  "$@" || rc=$?
+  case $rc in
+    0) echo "ok   $name ($((SECONDS - t0))s)" ;;
+    2) red "CANNOT RUN $name"; cannot+=("$name") ;;
+    *) red "FAIL $name"; fails+=("$name") ;;
+  esac
 }
 step package check_package "$tree"
 step tests check_tests "$tree"
@@ -141,7 +233,14 @@ step sinks check_sinks "$tree"
 step tests-with-change check_tests_with_change "$range"
 step whitespace check_whitespace "${ws[@]}"
 step gate-selftest "$here/gate-selftest"
-[ $full = 1 ] && step zen-smoke "$here/zen-smoke" --tree "$tree"
+[ $full = 1 ] && step zen check_zen "$tree"
 
-if [ ${#fails[@]} -gt 0 ]; then red "gate: FAILED: ${fails[*]}"; exit 1; fi
-echo "gate: pass ($([ $full = 1 ] && echo full || echo fast), ${SECONDS}s)"
+tier=$([ $full = 1 ] && echo full || echo fast)
+if [ $record = 1 ] && [ ${#fails[@]} = 0 ] && [ ${#cannot[@]} = 0 ]; then
+  { v=$("$here/zen-smoke" --version) && record_zen "$here/zen-versions" "$v"; } || { red "gate: CANNOT RUN: could not write dev/zen-versions"; exit 2; }
+  echo "recorded Zen $v in dev/zen-versions; commit it"
+fi
+note=$(zen_note "$here/zen-versions"); note=${note:+; $note}
+if [ ${#fails[@]} -gt 0 ]; then red "gate: FAILED: ${fails[*]} ($tier, ${SECONDS}s)${cannot:+; CANNOT RUN: ${cannot[*]}}$note"; exit 1; fi
+if [ ${#cannot[@]} -gt 0 ]; then red "gate: CANNOT RUN: ${cannot[*]} ($tier, ${SECONDS}s)$note"; exit 2; fi
+echo "gate: pass ($tier, ${SECONDS}s)$note"
