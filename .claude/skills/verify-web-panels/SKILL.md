@@ -14,11 +14,14 @@ description: Verify a sine-web-panels change in the real Zen browser (Linux: DES
    return { pass: tab?.linkedBrowser.currentURI.spec.startsWith("https://example.com"), url: tab?.linkedBrowser.currentURI.spec };
    ```
    A drive worth keeping goes in `dev/drives/NAME.js`: `dev/gate --full` runs the base smoke and every drive there, each in its own Zen (3 at once) with its own evidence dir, and fails a drive that returns no boolean `pass`.
+   **As a user** (the project's rule for anything a user can trigger): put the line `// needs: sway` in the drive. Zen then runs on Wayland in its own headless sway (own runtime dir, no session bus, so nothing of the live session is in reach) and the drive types through `wtype`, started with `Subprocess`. Model: `dev/drives/finder-sign-in.js`.
 3. **Another Zen**: `ZEN_BIN=/nix/store/…-zen-beta-<version>/bin/zen-beta dev/zen-smoke` (or `dev/gate --full`) runs that binary, so an old and a new version can be compared on one tree. `dev/zen-smoke --version` prints the version it would run.
 4. **Evidence**: paste the JSON and look at the screenshots (Read the PNGs). For a bug fix, run the same drive script on the old tree too (`--tree` pointing at a `git worktree` of the base) and show it failing.
 5. **Cleanup** is automatic: Zen quits, Xvfb is killed, and the profile is deleted unless `--keep` is given. `--keep` leaves the profile path on stderr; delete it after use.
 
 Measured gotchas (Zen 1.22.1b, DESK, unless a line says otherwise):
+- `wtype` in the headless sway (2026-12-24): begin with `-s 200`, without a pause the first keys are lost; its keymap is made up, so `event.code` is wrong and a shortcut the mod reads by `code` goes in through `nsITextInputProcessor`; Zen 1.27.1b loses keys around a full-width character, use `commitCompositionWith`. Compare the input's value before pressing Enter.
+- Firefox fetches its own lists from `*.mozilla.net` at any moment: leave them out when a drive counts requests.
 - Zen 1.27.1b ignores `-remote-allow-system-access` and wants `MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1` in the environment (2026-12-23); the smoke sets both.
 - Zen 1.27.1b lays the open panel out against the window, 1.22.1b against the page card: the same mod code put the panel beside the rail on 1.22.1b and over it on 1.27.1b (2026-12-23). Every other smoke check passed, so for anything visual assert rects.
 - `currentURI` and `remoteType` name the intended site even when the panel shows Firefox's error page; `browsingContext.currentWindowGlobal.documentURI` is `about:neterror?…` then (Zen 1.27.1b, dead proxy, 2026-12-23).

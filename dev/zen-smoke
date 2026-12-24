@@ -58,7 +58,15 @@ if [ -z "$real_chrome" ]; then
   done
 fi
 [ -n "$real_chrome" ] && [ -d "$real_chrome/JS" ] || fail "no Zen profile with Sine (chrome/JS + chrome/sine-mods); set ZEN_CHROME_DIR"
-command -v Xvfb >/dev/null || fail "no Xvfb on PATH"
+# A drive with the line "// needs: sway" acts as a user does: Zen runs in its own headless sway and the
+# drive types with wtype, which reaches only that sway.
+sway=0
+if [ -n "$drive" ] && grep -qx '// needs: sway' "$drive"; then sway=1; fi
+if [ $sway = 1 ]; then
+  for c in sway wtype; do command -v $c >/dev/null || fail "no $c on PATH, the drive needs it"; done
+else
+  command -v Xvfb >/dev/null || fail "no Xvfb on PATH"
+fi
 command -v python3 >/dev/null || fail "no python3 on PATH"
 { mkdir -p "$out" && [ -w "$out" ]; } 2>/dev/null || fail "cannot write evidence to $out"
 
@@ -78,7 +86,9 @@ cleanup() {
   if [ -n "$zen_pid" ] && kill "$zen_pid" 2>/dev/null; then
     gone "$zen_pid" 50 || kill -9 "$zen_pid" 2>/dev/null
   fi
-  [ -n "$xvfb_pid" ] && kill "$xvfb_pid" 2>/dev/null
+  if [ -n "$xvfb_pid" ] && kill "$xvfb_pid" 2>/dev/null; then
+    gone "$xvfb_pid" 20 || kill -9 "$xvfb_pid" 2>/dev/null
+  fi
   if [ "$keep" = 1 ]; then echo "zen-smoke: kept profile $prof" >&2; else
     rm -rf -- "$prof" || echo "zen-smoke: WARNING could not delete the profile $prof" >&2
   fi
@@ -106,20 +116,40 @@ user_pref("sine.engine.auto-update", false);
 user_pref("sine.web-panels.items", "[{\"type\":\"panel\",\"id\":\"panel-smoke\",\"url\":\"https://example.com/\"}]");
 EOF
 
-# -displayfd: Xvfb takes a free display itself and writes its number once it accepts connections.
-Xvfb -displayfd 3 -screen 0 1600x1000x24 -nolisten tcp 3>"$prof/display" >"$prof/xvfb.log" 2>&1 &
-xvfb_pid=$!
-for _ in $(seq 1 100); do
-  [ ! -s "$prof/display" ] || break
-  kill -0 "$xvfb_pid" 2>/dev/null || break
-  sleep 0.1
-done
-[ -s "$prof/display" ] || fail "Xvfb gave no display: $(tail -n 3 "$prof/xvfb.log")"
-disp=":$(tr -d '[:space:]' <"$prof/display")"
+# No session bus and no ssh agent of the user. The bus variable names a socket that does not exist
+# instead of being unset: without it the NixOS sway wrapper starts sway under a dbus-run-session.
+apart=(SSH_AUTH_SOCK= DBUS_SESSION_BUS_ADDRESS="unix:path=$prof/no-bus")
+if [ $sway = 1 ]; then
+  # Its own runtime dir: Zen and wtype find no compositor but this one.
+  mkdir -m 700 "$prof/rt"
+  printf 'output HEADLESS-1 mode 1600x1000\ndefault_border none\nxwayland disable\n' >"$prof/sway.conf"
+  env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK "${apart[@]}" XDG_RUNTIME_DIR="$prof/rt" WLR_BACKENDS=headless \
+    WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway -c "$prof/sway.conf" >"$prof/sway.log" 2>&1 &
+  xvfb_pid=$!
+  for _ in $(seq 1 100); do
+    [ ! -S "$prof/rt/wayland-1" ] || break
+    kill -0 "$xvfb_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ -S "$prof/rt/wayland-1" ] || fail "no sway: $(tail -n 3 "$prof/sway.log")"
+  surface=(-u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$prof/rt" WAYLAND_DISPLAY=wayland-1 MOZ_ENABLE_WAYLAND=1)
+else
+  # -displayfd: Xvfb takes a free display itself and writes its number once it accepts connections.
+  Xvfb -displayfd 3 -screen 0 1600x1000x24 -nolisten tcp 3>"$prof/display" >"$prof/xvfb.log" 2>&1 &
+  xvfb_pid=$!
+  for _ in $(seq 1 100); do
+    [ ! -s "$prof/display" ] || break
+    kill -0 "$xvfb_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  [ -s "$prof/display" ] || fail "Xvfb gave no display: $(tail -n 3 "$prof/xvfb.log")"
+  disp=":$(tr -d '[:space:]' <"$prof/display")"
+  surface=(-u WAYLAND_DISPLAY DISPLAY="$disp" MOZ_ENABLE_WAYLAND=0)
+fi
 # Measured 2026-11-27 (Zen 1.22.1b): without -remote-allow-system-access chrome context sees NO
 # windows; --headless likewise shows no browser window to Marionette. Hence Xvfb, not headless.
 # Zen 1.27.1b (measured 2026-12-23) ignores the flag and wants the environment variable; both are set.
-env -u WAYLAND_DISPLAY DISPLAY="$disp" MOZ_ENABLE_WAYLAND=0 MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 \
+env "${surface[@]}" "${apart[@]}" MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1 \
   "$zen" -profile "$prof" -no-remote -marionette -remote-allow-system-access >"$prof/zen.log" 2>&1 &
 zen_pid=$!
 
