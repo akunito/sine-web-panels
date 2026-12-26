@@ -77,6 +77,8 @@ try {
     "user:hun@ter/2@example.com", "ssh root:hunter2", "password: hunter2", "user:P@hunter2", "https://user:hunter2",
     "bob@example.com / hunter2", "example.com/login user:hunter2",
     "https://example.com/login?next=/ bob@example.com hunter2",
+    "user:pass@hunter2.example", "https://user:pass@hunter2.example/", "bob: hunter2",
+    "first.last:12345", "example.com:8080/a", "https://bob@hunter2.example/",
   ]) {
     const r = await enter(text);
     seen.push(r);
@@ -86,17 +88,16 @@ try {
     ["localhost:18999/Admin?Id=Ab", "http://localhost:18999/Admin?Id=Ab"],
     ["127.0.0.1:18999", "http://127.0.0.1:18999/"],
     ["http://localhost:18999/@vite/client", "http://localhost:18999/@vite/client"],
-    ["example.com:8080/a", "http://example.com:8080/a"],
-    ["user:hunter2@example.com", "https://example.com/"],
+    ["http://example.com:8080/a", "http://example.com:8080/a"],
   ]) {
     const r = await enter(text);
     seen.push(r);
     if (!r.label.startsWith("Open ") || r.tabs !== 1 || !r.requests.includes(wanted) || r.requests.some(u => u.includes("hunter2"))) fails.push(r);
   }
-  for (const text of ["who is ada", "note: buy milk"]) {
+  for (const text of ["who is ada", "note: buy milk", "site:example.com milk", "Star Wars: Milk"]) {
     const r = await enter(text);
     seen.push(r);
-    if (!r.label.startsWith("Search for") || r.tabs !== 1 || !r.requests.some(u => /ada|milk/.test(u))) fails.push(r);
+    if (!r.label.startsWith("Search for") || r.tabs !== 1 || !r.requests.some(u => /ada|milk/i.test(u))) fails.push(r);
   }
 } finally {
   await sleep(500);
@@ -104,6 +105,6 @@ try {
   Services.obs.removeObserver(dnsWatcher, "dns-resolution-request");
 }
 // Whatever came late, or was no http request. "ter", "user" and "corp" are hosts of the texts above.
-const leaked = [...requests.filter(u => /hunter2/i.test(u)), ...lookups.filter(h => /hunter2|^(user|corp|ter)$/i.test(h))];
+const leaked = [...requests.filter(u => /hunter2/i.test(u)), ...lookups.filter(h => /hunter2|^(user|corp|ter|first\.last)$/i.test(h))];
 if (leaked.length) fails.push({ leaked });
 return { pass: !fails.length, fails, lookups, seen };
